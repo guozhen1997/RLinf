@@ -42,7 +42,17 @@ def main(cfg) -> None:
     actor_placement = component_placement.get_strategy("actor")
 
     if cfg.actor.training_backend == "fsdp" or cfg.actor.training_backend == "fsdp2":
-        actor_group = FSDPVlaSftWorker.create_group(cfg).launch(
+        worker_cls = FSDPVlaSftWorker
+        if (
+            cfg.actor.model.model_type == "gr00t_n1d7"
+            and cfg.actor.model.get("training_mode") == "robottt"
+        ):
+            from rlinf.workers.sft.fsdp_robottt_sft_worker import (
+                FSDPRoboTTTSftWorker,
+            )
+
+            worker_cls = FSDPRoboTTTSftWorker
+        actor_group = worker_cls.create_group(cfg).launch(
             cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
         )
 

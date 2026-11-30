@@ -208,10 +208,65 @@ def convert_to_isaaclab_stack_cube_action(
     return action_array
 
 
+def convert_robocasa365_obs_to_gr00t_format(env_obs):
+    """Convert RoboCasa365 PandaOmron observations to GR00T N1.7 processor inputs."""
+
+    def _to_numpy(value):
+        return (
+            value.detach().cpu().numpy()
+            if torch.is_tensor(value)
+            else np.asarray(value)
+        )
+
+    states = _to_numpy(env_obs["states"]).astype(np.float32, copy=False)
+    if states.ndim != 2 or states.shape[1] != 16:
+        raise ValueError(f"Expected [B, 16] RoboCasa365 states, got {states.shape}")
+    extra = _to_numpy(env_obs["extra_view_images"])
+    right = extra[:, 0] if extra.ndim == 5 else extra
+    return {
+        "video.robot0_agentview_left": _to_numpy(env_obs["main_images"])[:, None],
+        "video.robot0_agentview_right": right[:, None],
+        "video.robot0_eye_in_hand": _to_numpy(env_obs["wrist_images"])[:, None],
+        "state.base_position": states[:, None, 0:3],
+        "state.base_rotation": states[:, None, 3:7],
+        "state.end_effector_position_relative": states[:, None, 7:10],
+        "state.end_effector_rotation_relative": states[:, None, 10:14],
+        "state.gripper_qpos": states[:, None, 14:16],
+        "annotation.human.task_description": list(env_obs["task_descriptions"]),
+    }
+
+
+def convert_to_robocasa365_action_n1d7(
+    action_chunk: dict[str, np.ndarray],
+    chunk_size: int = 8,
+    binary_threshold: float = 0.0,
+) -> np.ndarray:
+    """Convert GR00T N1.7 decoded action chunk to 12-dim RoboCasa365 PandaOmron controls."""
+    components = []
+    for key, dim in (
+        ("end_effector_position", 3),
+        ("end_effector_rotation", 3),
+        ("gripper_close", 1),
+        ("base_motion", 4),
+        ("control_mode", 1),
+    ):
+        value = np.asarray(action_chunk[key])
+        if value.ndim != 3 or value.shape[1] < chunk_size or value.shape[2] != dim:
+            raise ValueError(
+                f"Expected [B, >= {chunk_size}, {dim}] for {key}, got {value.shape}"
+            )
+        value = value[:, :chunk_size]
+        if key in ("gripper_close", "control_mode"):
+            value = np.where(value < binary_threshold, -1.0, 1.0)
+        components.append(value)
+    return np.concatenate(components, axis=-1).astype(np.float32)
+
+
 OBS_CONVERSION = {
     "maniskill": convert_maniskill_obs_to_gr00t_format,
     "libero": convert_libero_obs_to_gr00t_format,
     "isaaclab_stack_cube": convert_libero_obs_to_gr00t_format,
+    "robocasa365": convert_robocasa365_obs_to_gr00t_format,
 }
 
 ACTION_CONVERSION_N1D5 = {
@@ -230,6 +285,7 @@ ACTION_CONVERSION_N1D7 = {
     "libero": convert_to_libero_action_n1d7,
     "maniskill": convert_to_maniskill_action,
     "isaaclab_stack_cube": convert_to_isaaclab_stack_cube_action,
+    "robocasa365": convert_to_robocasa365_action_n1d7,
 }
 
 

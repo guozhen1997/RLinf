@@ -1,0 +1,85 @@
+# Evaluation config for GR00T-N1.7 SFT baseline on RoboCasa365 BowlAndCup.
+# Uses standard RLinf MultiStepRolloutWorker + EnvWorker (aligned with PR #1861).
+defaults:
+  - env/robocasa365@env.eval
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    env,rollout: all
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  max_epochs: 1
+  max_steps: -1
+  val_check_interval: -1
+  save_interval: -1
+  resume_dir: null
+  ckpt_path: null
+  logger:
+    log_path: "../results"
+    project_name: robottt
+    experiment_name: robocasa365_bowlandcup_gr00t_n1d7_eval
+    logger_backends: [tensorboard]
+
+env:
+  group_name: EnvGroup
+  enable_offload: false
+  eval:
+    task_names: [BowlAndCup]
+    task_soup: []
+    task_mode: null
+    task_sampling_strategy: ordered
+    total_num_envs: 8
+    rollout_epoch: 3
+    auto_reset: false
+    ignore_terminations: false
+    episode_horizon_source: max_episode_steps
+    max_episode_steps: 2400
+    max_steps_per_rollout_epoch: 2400
+    use_fixed_reset_state_ids: true
+    group_size: 1
+    is_eval: true
+    seed: 7
+    seed_strategy: global_unique
+    video_cfg:
+      save_video: true
+      info_on_video: true
+      extra_info_on_video: [episode.success_once, episode.episode_len]
+      video_base_dir: ${runner.logger.log_path}/video/eval
+    init_params:
+      camera_heights: 256
+      camera_widths: 256
+    observation:
+      state_layout: [base_pos, base_quat, base_to_eef_pos, base_to_eef_quat, gripper_qpos]
+    action_space:
+      binarize_gripper_control: false
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  enable_offload: false
+  pipeline_stage_num: 1
+  model:
+    model_type: gr00t_n1d7
+    model_path: /path/to/checkpoints/global_step_20000
+    backbone_model_path: /path/to/Cosmos-Reason2-2B
+    precision: bf16
+    embodiment_tag: new_embodiment
+    obs_converter_type: robocasa365
+    action_dim: 12
+    num_action_chunks: 8
+    denoising_steps: 4
+    rl_head_config:
+      add_value_head: false
+      disable_dropout: true

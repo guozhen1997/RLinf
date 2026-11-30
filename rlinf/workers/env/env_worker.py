@@ -876,6 +876,8 @@ class EnvWorker(Worker):
             data["rlt_switch_flags"] = env_batch.get("rlt_switch_flags", None)
             data["intervene_flags"] = env_batch.get("intervene_flags", None)
             data["dones"] = env_batch.get("dones", None)
+        elif env_batch.get("dones", None) is not None:
+            data["dones"] = env_batch["dones"]
         return data
 
     def _select_trajectory_infos(

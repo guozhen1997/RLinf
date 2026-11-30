@@ -752,6 +752,22 @@ class MultiStepRolloutWorker(Worker):
                 intervene_requested=request.intervene_flags,
                 expert_model=self.expert_model,
             )
+        if hasattr(self.hf_model, "reset_ttt_memory") and getattr(
+            self.hf_model, "_ttt_enabled", False
+        ):
+            ttt_kwargs = dict(policy_kwargs) if policy_kwargs else {}
+            if request.sources:
+                ttt_kwargs["ttt_env_ids"] = [
+                    (source.key.env_rank, source.key.stage_id, idx)
+                    for source in request.sources
+                    for idx in range(source.size)
+                ]
+            if request.dones is not None:
+                batch_size = self._infer_policy_input_batch_size(request)
+                ttt_kwargs["ttt_reset_mask"] = (
+                    request.dones.reshape(batch_size, -1).any(dim=1).cpu()
+                )
+            policy_kwargs = ttt_kwargs
         return self.predict(
             request.obs,
             mode=mode,
@@ -1500,6 +1516,8 @@ class MultiStepRolloutWorker(Worker):
             self.reload_model()
         if self.prefix_runtime is not None:
             self.prefix_runtime.reset("eval")
+        if hasattr(self.hf_model, "reset_ttt_memory"):
+            self.hf_model.reset_ttt_memory()
         if self.env_decoupled_mode:
             while True:
                 (
@@ -1586,7 +1604,9 @@ class MultiStepRolloutWorker(Worker):
                                 )
                                 left[rank] = (left[rank] - 1) // epoch * epoch
                             continue
-                        if self.prefix_runtime is not None:
+                        if self.prefix_runtime is not None or getattr(
+                            self.hf_model, "_ttt_enabled", False
+                        ):
                             for rank, shard in zip(group, shards):
                                 spec = self.eval_layout.spec_of_rank(rank)
                                 epoch_steps = spec.chunk_steps(
