@@ -46,6 +46,14 @@ Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fi
 
       Run full-parameter SFT and evaluation for Qwen2.5-VL, Qwen3-VL, and Qwen3-VL-MoE.
 
+   .. grid-item-card:: RoboTTT SFT
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/gr00t.png
+      :img-alt: RoboTTT SFT on GR00T-N1.7
+      :link: embodied/sft_robottt
+      :link-type: doc
+
+      Train GR00T-N1.7 with RoboTTT fast-weight sequence SFT and the single-step SFT baseline on RoboCasa365.
+
 .. toctree::
    :hidden:
    :maxdepth: 2
@@ -55,3 +63,4 @@ Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fi
    DreamZero <embodied/sft_dreamzero>
    FastWAM <embodied/sft_fastwam>
    Qwen-VL <embodied/sft_vlm>
+   RoboTTT <embodied/sft_robottt>

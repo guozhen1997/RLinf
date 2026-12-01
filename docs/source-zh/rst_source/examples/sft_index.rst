@@ -46,6 +46,14 @@ SFT 与模仿学习
 
       对 Qwen2.5-VL、Qwen3-VL 和 Qwen3-VL-MoE 做全量 SFT 与评估。
 
+   .. grid-item-card:: RoboTTT 监督微调
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/gr00t.png
+      :img-alt: GR00T-N1.7 上的 RoboTTT 监督微调
+      :link: embodied/sft_robottt
+      :link-type: doc
+
+      在 RoboCasa365 上运行 GR00T-N1.7 的 RoboTTT 快权重序列 SFT 与单步 SFT 基线。
+
 .. toctree::
    :hidden:
    :maxdepth: 2
@@ -55,3 +63,4 @@ SFT 与模仿学习
    DreamZero <embodied/sft_dreamzero>
    FastWAM <embodied/sft_fastwam>
    Qwen-VL <embodied/sft_vlm>
+   RoboTTT <embodied/sft_robottt>
