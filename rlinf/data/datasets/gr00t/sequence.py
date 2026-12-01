@@ -83,17 +83,42 @@ def sample_episode_anchors(
 
 
 class PackedEpisodeSampler(Sampler):
-    """Infinite rank-sharded episode sampler with exact epoch permutation and resume."""
+    """Infinite rank-sharded episode sampler with exact epoch permutation and resume.
 
-    def __init__(self, size: int, seed: int, rank: int, world_size: int):
+    When ``episode_lengths`` and ``bucket_size`` (> 1) are provided, each epoch
+    groups episodes of similar lengths into buckets of size ``bucket_size``,
+    shuffles within each bucket, and shuffles the bucket order. Every episode
+    still appears exactly once per epoch while minimizing cross-rank padding.
+    """
+
+    def __init__(
+        self,
+        size: int,
+        seed: int,
+        rank: int,
+        world_size: int,
+        *,
+        episode_lengths: list[int] | None = None,
+        bucket_size: int | None = None,
+    ):
         if size <= 0 or world_size <= 0:
             raise ValueError("Episode count and world_size must be positive")
         if not 0 <= rank < world_size:
             raise ValueError("rank must be in [0, world_size)")
+        if episode_lengths is not None and len(episode_lengths) != size:
+            raise ValueError("episode_lengths must match episode count")
         self.size = size
         self.seed = seed
         self.rank = rank
         self.world_size = world_size
+        self.episode_lengths = (
+            [int(x) for x in episode_lengths] if episode_lengths is not None else None
+        )
+        self.bucket_size = (
+            int(bucket_size)
+            if bucket_size is not None and int(bucket_size) > 1
+            else None
+        )
 
     def __iter__(self):
         return _PackedEpisodeIterator(self)
@@ -104,10 +129,15 @@ class PackedEpisodeSampler(Sampler):
             "seed": self.seed,
             "rank": self.rank,
             "world_size": self.world_size,
+            "bucket_size": self.bucket_size,
         }
 
     def load_state_dict(self, state: dict) -> None:
-        if state != self.state_dict():
+        expected = self.state_dict()
+        # Allow resuming checkpoints saved before bucket_size existed.
+        if "bucket_size" not in state and expected["bucket_size"] is None:
+            expected = {k: v for k, v in expected.items() if k != "bucket_size"}
+        if state != expected:
             raise ValueError("PackedEpisodeSampler identity changed on resume")
 
 
@@ -121,16 +151,55 @@ class _PackedEpisodeIterator:
     def __iter__(self):
         return self
 
+    def _build_epoch_order(self, epoch: int) -> list[int]:
+        s = self.sampler
+        rng = np.random.default_rng(sample_seed(s.seed, epoch, 0, 1))
+        if s.episode_lengths is None or s.bucket_size is None:
+            return rng.permutation(s.size).tolist()
+        # Tie-break equal lengths randomly each epoch, bucket by length aligned
+        # to global step boundaries, then shuffle both inside and across buckets.
+        tie_break = rng.random(s.size)
+        sorted_indices = sorted(
+            range(s.size), key=lambda idx: (s.episode_lengths[idx], tie_break[idx])
+        )
+        lead = (-epoch * s.size) % s.bucket_size
+        full_start = 0
+        lead_bucket = []
+        if lead:
+            # Take the leading partial step from a randomly chosen contiguous
+            # length slice so every subsequent full bucket aligns cleanly to a step.
+            lead_offset = int(rng.integers(0, max(1, s.size - lead + 1)))
+            lead_bucket = sorted_indices[lead_offset : lead_offset + lead]
+            remaining = (
+                sorted_indices[:lead_offset] + sorted_indices[lead_offset + lead :]
+            )
+            rng.shuffle(lead_bucket)
+        else:
+            remaining = sorted_indices
+        buckets = [
+            remaining[i : i + s.bucket_size]
+            for i in range(full_start, len(remaining), s.bucket_size)
+        ]
+        full_buckets = [b for b in buckets if len(b) == s.bucket_size]
+        tail_buckets = [b for b in buckets if len(b) < s.bucket_size]
+        for bucket in full_buckets:
+            rng.shuffle(bucket)
+        for bucket in tail_buckets:
+            rng.shuffle(bucket)
+        full_perm = rng.permutation(len(full_buckets)).tolist()
+        ordered = list(lead_bucket)
+        for b_idx in full_perm:
+            ordered.extend(full_buckets[b_idx])
+        for bucket in tail_buckets:
+            ordered.extend(bucket)
+        return ordered
+
     def __next__(self) -> tuple[int, int]:
         s = self.sampler
         position = self.cursor * s.world_size + s.rank
         epoch, offset = divmod(position, s.size)
         if epoch != self.cached_epoch:
-            self.order = (
-                np.random.default_rng(sample_seed(s.seed, epoch, 0, 1))
-                .permutation(s.size)
-                .tolist()
-            )
+            self.order = self._build_epoch_order(epoch)
             self.cached_epoch = epoch
         self.cursor += 1
         return epoch, int(self.order[offset])
@@ -365,6 +434,7 @@ def build_gr00t_sequence_dataloader(
     cfg, world_size: int, rank: int, data_paths: Any = None, eval_dataset: bool = False
 ):
     """Build the ordered full-episode sequence dataloader for RoboTTT SFT."""
+    from gr00t.configs.data.embodiment_configs import MODALITY_CONFIGS
     from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
     from gr00t.data.embodiment_tags import EmbodimentTag
     from gr00t.data.stats import generate_rel_stats, generate_stats
@@ -414,7 +484,8 @@ def build_gr00t_sequence_dataloader(
     else:
         if rank == 0:
             generate_stats(resolved_path)
-            generate_rel_stats(resolved_path, tag)
+            if tag.value in MODALITY_CONFIGS:
+                generate_rel_stats(resolved_path, tag)
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
         episode_loader = LeRobotEpisodeLoader(
@@ -451,15 +522,29 @@ def build_gr00t_sequence_dataloader(
     kwargs = (
         {"prefetch_factor": int(data_cfg.get("prefetch_factor", 1))} if workers else {}
     )
+    micro_batch_size = int(cfg.actor.micro_batch_size)
+    length_bucketed = bool(seq_cfg.get("length_bucketed", False))
+    bucket_size = (
+        int(seq_cfg.get("length_bucket_size", world_size * micro_batch_size))
+        if length_bucketed
+        else None
+    )
     generator = torch.Generator().manual_seed(int(cfg.actor.seed) + rank)
     loader = Gr00tSequenceDataLoader(
         dataset,
-        batch_size=int(cfg.actor.micro_batch_size),
+        batch_size=micro_batch_size,
         sampler=PackedEpisodeSampler(
-            len(dataset), int(cfg.actor.seed), rank, world_size
+            len(dataset),
+            int(cfg.actor.seed),
+            rank,
+            world_size,
+            episode_lengths=dataset.episode_lengths if length_bucketed else None,
+            bucket_size=bucket_size,
         ),
         collate_fn=Gr00tSequenceCollator(processor),
         num_workers=workers,
+        pin_memory=True,
+        persistent_workers=workers > 0,
         generator=generator,
         drop_last=False,
         **kwargs,

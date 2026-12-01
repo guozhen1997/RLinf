@@ -42,6 +42,7 @@ class TTTTransformerBlock(BasicTransformerBlock):
         anchor_valid=None,
         reset_mask=None,
         active_tokens=None,
+        write_tokens=None,
     ):
         if anchor_valid is None:
             raise ValueError(
@@ -78,6 +79,7 @@ class TTTTransformerBlock(BasicTransformerBlock):
             anchor_valid,
             reset_mask,
             active_tokens=active_tokens,
+            write_tokens=write_tokens,
         )
         hidden_states = hidden_states + residual.flatten(0, 1).to(hidden_states.dtype)
         hidden_states = self.ff(self.norm3(hidden_states)) + hidden_states
@@ -103,6 +105,7 @@ class TTTDiT(AlternateVLDiT):
         anchor_valid=None,
         reset_mask=None,
         active_tokens=None,
+        write_tokens=None,
     ):
         if anchor_valid is None:
             raise ValueError(
@@ -125,7 +128,9 @@ class TTTDiT(AlternateVLDiT):
         if image_mask is None or backbone_attention_mask is None:
             raise ValueError("Alternating VL DiT requires image and backbone masks")
         b = anchor_valid.shape[0]
-        _validate_memory(memory, b, len(self.transformer_blocks))
+        _validate_memory(
+            memory, b, len(self.transformer_blocks), check_values=not self.training
+        )
         position = (
             torch.zeros(b, device=hidden_states.device, dtype=torch.long)
             if memory is None
@@ -140,11 +145,39 @@ class TTTDiT(AlternateVLDiT):
         non_image_attention_mask = (~image_mask) & backbone_attention_mask
         states, updates = [], []
         token_mask = None
-        if active_tokens is not None:
-            token_mask = (
-                torch.arange(hidden_states.shape[1], device=hidden_states.device)
-                < active_tokens
-            ).expand(hidden_states.shape[0], -1)
+        seq_len = hidden_states.shape[1]
+        eff_active = seq_len if active_tokens is None else active_tokens
+        eff_write = eff_active if write_tokens is None else write_tokens
+        mask_cache = getattr(self, "_token_mask_cache", None)
+        if mask_cache is None:
+            mask_cache = {}
+            self._token_mask_cache = mask_cache
+        if eff_write < eff_active:
+            # Block-causal self-attention mask: writable prefix tokens [0:write]
+            # (registers + state + executed action chunk) cannot attend to future
+            # lookahead action tokens [write:active], preventing cross-anchor
+            # future action label leakage through self-attention layers.
+            cache_key = (seq_len, eff_active, eff_write, hidden_states.device)
+            base_mask = mask_cache.get(cache_key)
+            if base_mask is None:
+                q_idx = torch.arange(seq_len, device=hidden_states.device)[:, None]
+                k_idx = torch.arange(seq_len, device=hidden_states.device)[None, :]
+                base_mask = torch.where(
+                    q_idx < eff_write,
+                    k_idx < eff_write,
+                    k_idx < eff_active,
+                ).unsqueeze(0)
+                mask_cache[cache_key] = base_mask
+            token_mask = base_mask.expand(hidden_states.shape[0], -1, -1)
+        elif active_tokens is not None:
+            cache_key = (seq_len, active_tokens, active_tokens, hidden_states.device)
+            base_mask = mask_cache.get(cache_key)
+            if base_mask is None:
+                base_mask = (
+                    torch.arange(seq_len, device=hidden_states.device) < active_tokens
+                ).unsqueeze(0)
+                mask_cache[cache_key] = base_mask
+            token_mask = base_mask.expand(hidden_states.shape[0], -1)
         for index, block in enumerate(self.transformer_blocks):
             cross = index % 2 == 0
             selected_mask = (
@@ -163,6 +196,7 @@ class TTTDiT(AlternateVLDiT):
                 anchor_valid=anchor_valid,
                 reset_mask=reset_mask,
                 active_tokens=active_tokens,
+                write_tokens=write_tokens,
             )
             states.append(candidate)
             updates.append(update)
@@ -219,12 +253,18 @@ def _install_ttt(model, cfg) -> None:
     model._clean_write_probability = clean_write_prob
     padding_aware = bool(config.get("padding_aware_ttt", True))
     horizon = int(config.get("memory_action_horizon", head.action_horizon))
+    write_horizon = int(config.get("memory_write_action_horizon", horizon))
     if padding_aware and (not enabled or not 1 <= horizon <= head.action_horizon):
         raise ValueError(
             "padding_aware_ttt requires use_ttt=True and a valid memory_action_horizon"
         )
+    if not 1 <= write_horizon <= horizon:
+        raise ValueError(
+            "memory_write_action_horizon must be in [1, memory_action_horizon]"
+        )
     model._padding_aware_ttt = padding_aware
     model._memory_action_horizon = horizon
+    model._memory_write_action_horizon = write_horizon
     width = dit.inner_dim
     if enabled:
         options.setdefault("hidden_size", width)
@@ -272,6 +312,8 @@ def sequence_loss(
     anchor_valid: torch.Tensor,
     supervision: torch.Tensor,
     denominator: torch.Tensor,
+    *,
+    validate: bool = True,
 ) -> torch.Tensor:
     """Reduce masked action errors using the full-sequence or global-anchor denominator."""
     if action_loss.shape != action_mask.shape or action_loss.ndim != 3:
@@ -281,23 +323,26 @@ def sequence_loss(
     b, t = anchor_valid.shape
     if action_loss.shape[0] != b * t or denominator.shape != (b,):
         raise ValueError("Action batch and denominators must match anchor masks")
-    if not torch.all(denominator > 0):
-        raise ValueError("Every sequence must have a positive supervision denominator")
     selected = anchor_valid & supervision
     counts = action_mask.float().sum(dim=(1, 2)).reshape(b, t)
-    if torch.any(selected & (counts <= 0)):
-        raise ValueError("Supervised anchors must contain valid actions")
+    if validate:
+        if not torch.all(denominator > 0):
+            raise ValueError(
+                "Every sequence must have a positive supervision denominator"
+            )
+        if torch.any(selected & (counts <= 0)):
+            raise ValueError("Supervised anchors must contain valid actions")
     per_anchor = action_loss.float().sum(dim=(1, 2)).reshape(b, t) / counts.clamp_min(1)
     masked = torch.where(selected, per_anchor, torch.zeros_like(per_anchor))
     return (masked.sum(1) / denominator.float()).mean()
 
 
-def _validate_memory(memory, batch_size, layers=None):
+def _validate_memory(memory, batch_size, layers=None, *, check_values: bool = True):
     if memory is None:
         return
     if memory.position.shape != (batch_size,) or memory.position.dtype != torch.long:
         raise ValueError("Memory position must match the environment batch")
-    if (memory.position < 0).any():
+    if check_values and (memory.position < 0).any():
         raise ValueError("Memory positions must be nonnegative")
     if layers is not None and len(memory.layers) != layers:
         raise ValueError("Memory layer count must match the DiT")
@@ -309,10 +354,18 @@ def _validate_memory(memory, batch_size, layers=None):
         raise ValueError("Every fast-state tensor must match the environment batch")
 
 
+def _memory_is_finite(memory) -> torch.Tensor | None:
+    """Vectorized GPU-only finiteness check across all fast-weight tensors (0 syncs)."""
+    if memory is None or not memory.layers:
+        return None
+    tensors = [value for state in memory.layers for value in state]
+    norms = torch._foreach_norm(tensors)
+    return torch.isfinite(torch.stack(norms)).all()
+
+
 def _finite_memory(memory):
-    if memory is not None and any(
-        not torch.isfinite(value).all() for state in memory.layers for value in state
-    ):
+    is_finite = _memory_is_finite(memory)
+    if is_finite is not None and not bool(is_finite.item()):
         raise FloatingPointError("Non-finite recurrent fast state")
 
 
@@ -355,6 +408,35 @@ def _encode(model, data, *, training):
     return features, state_features, action_inputs
 
 
+def _encode_actions(head, actions, buckets, embodiment):
+    if head._mask_padded_action_dims:
+        dim = actions.shape[-1]
+        cache = getattr(head, "_valid_dims_cache", None)
+        if cache is None:
+            cache = {}
+            head._valid_dims_cache = cache
+        key = (dim, actions.device)
+        valid_dims = cache.get(key)
+        if valid_dims is None:
+            valid_dims = torch.arange(dim, device=actions.device) < head._valid_action_dim
+            cache[key] = valid_dims
+        actions = actions.masked_fill(~valid_dims, 0)
+    encoded = head.action_encoder(actions, buckets, embodiment)
+    if head.config.add_pos_embed:
+        seq_len = encoded.shape[1]
+        slot_cache = getattr(head, "_pos_slots_cache", None)
+        if slot_cache is None:
+            slot_cache = {}
+            head._pos_slots_cache = slot_cache
+        slot_key = (seq_len, encoded.device)
+        slots = slot_cache.get(slot_key)
+        if slots is None:
+            slots = torch.arange(seq_len, dtype=torch.long, device=encoded.device)
+            slot_cache[slot_key] = slots
+        encoded = encoded + head.position_embedding(slots).unsqueeze(0)
+    return encoded
+
+
 def _velocity(
     head,
     actions,
@@ -367,17 +449,9 @@ def _velocity(
     reset=None,
     *,
     active_tokens=None,
+    write_tokens=None,
 ):
-    if head._mask_padded_action_dims:
-        valid_dims = (
-            torch.arange(actions.shape[-1], device=actions.device)
-            < head._valid_action_dim
-        )
-        actions = actions.masked_fill(~valid_dims, 0)
-    encoded = head.action_encoder(actions, buckets, embodiment)
-    if head.config.add_pos_embed:
-        slots = torch.arange(encoded.shape[1], dtype=torch.long, device=encoded.device)
-        encoded = encoded + head.position_embedding(slots).unsqueeze(0)
+    encoded = _encode_actions(head, actions, buckets, embodiment)
     tokens = [state, encoded]
     if head._ttt_register_count:
         tokens.insert(0, head.ttt_registers.expand(actions.shape[0], -1, -1))
@@ -391,6 +465,7 @@ def _velocity(
         anchor_valid=valid,
         reset_mask=reset,
         active_tokens=active_tokens,
+        write_tokens=write_tokens,
     )
     prediction = head.action_decoder(output, embodiment)[:, -head.action_horizon :]
     return prediction, candidate, update
@@ -407,6 +482,7 @@ def _sample_actions(
     reset=None,
     *,
     active_tokens=None,
+    write_tokens=None,
 ):
     actions = noise
     dt = 1.0 / head.num_inference_timesteps
@@ -426,6 +502,7 @@ def _sample_actions(
             valid,
             reset,
             active_tokens=active_tokens,
+            write_tokens=write_tokens,
         )
         actions = actions + dt * velocity
     return actions
@@ -442,6 +519,8 @@ def _write(
     reset=None,
     *,
     active_tokens=None,
+    write_tokens=None,
+    return_prediction: bool = False,
 ):
     buckets = torch.full(
         (actions.shape[0],),
@@ -449,7 +528,7 @@ def _write(
         device=actions.device,
         dtype=torch.long,
     )
-    _, candidate, update = _velocity(
+    prediction, candidate, update = _velocity(
         head,
         actions,
         buckets,
@@ -460,7 +539,10 @@ def _write(
         valid,
         reset,
         active_tokens=active_tokens,
+        write_tokens=write_tokens,
     )
+    if return_prediction:
+        return candidate, update, prediction
     return candidate, update
 
 
@@ -521,8 +603,12 @@ def ttt_sequence_forward(model, data: dict, memory: TTTMemory | None = None) -> 
             "ttt_update_rms": loss.new_zeros(()),
         }
 
-    _validate_memory(memory, b)
-    _finite_memory(memory)
+    validated_on_cpu = bool(data.get("validated_on_cpu", False))
+    if "validated_on_cpu" in data:
+        data = {k: v for k, v in data.items() if k != "validated_on_cpu"}
+    _validate_memory(memory, b, check_values=not validated_on_cpu)
+    if not validated_on_cpu:
+        _finite_memory(memory)
     enabled = model._ttt_enabled
     memory_source = model._training_memory_source
     clean_write_prob = model._clean_write_probability
@@ -538,8 +624,23 @@ def ttt_sequence_forward(model, data: dict, memory: TTTMemory | None = None) -> 
     with phase("observation_encoding"):
         features, state, action_inputs = _encode(model, data, training=True)
     actions = action_inputs.action
-    active_tokens = _resolve_active_tokens(
-        model, head, action_inputs.action_mask, valid, data["supervision"]
+    if validated_on_cpu:
+        active_tokens = (
+            head._ttt_register_count + 1 + model._memory_action_horizon
+            if model._padding_aware_ttt
+            else None
+        )
+    else:
+        active_tokens = _resolve_active_tokens(
+            model, head, action_inputs.action_mask, valid, data["supervision"]
+        )
+    write_horizon = getattr(
+        model, "_memory_write_action_horizon", model._memory_action_horizon
+    )
+    write_tokens = (
+        head._ttt_register_count + 1 + write_horizon
+        if active_tokens is not None or write_horizon < head.action_horizon
+        else None
     )
     noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
     time = head.sample_time(
@@ -569,14 +670,56 @@ def ttt_sequence_forward(model, data: dict, memory: TTTMemory | None = None) -> 
             valid,
             data["supervision"],
             data["denominator"],
+            validate=not validated_on_cpu,
         )
         return {"loss": loss, "memory": None, "ttt_update_rms": update}
 
     def anchor(value, index):
         return value.reshape(b, t, *value.shape[1:])[:, index]
 
-    losses, updates = [], []
     reset = data.get("reset_mask")
+    clean_schedule = [False] * t
+    if memory_source == "supervised_noisy" and clean_write_prob > 0.0:
+        # Stratified count keeps exact marginal probability clean_write_prob per
+        # anchor while bounding per-segment clean writes to ceil(t * p) to prevent
+        # random activation memory spikes on long runs.
+        expected = t * clean_write_prob
+        base_k = int(expected)
+        extra_p = expected - base_k
+        flags = torch.zeros(t, device=actions.device, dtype=torch.int32)
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            k = base_k + int(torch.rand(1, device=actions.device).item() < extra_p)
+            if k > 0:
+                chosen = torch.randperm(t, device=actions.device)[:k]
+                flags[chosen] = 1
+        if torch.distributed.is_initialized():
+            torch.distributed.broadcast(flags, src=0)
+        clean_schedule = [bool(x) for x in flags.tolist()]
+
+    # Batch action_encoder and positional embeddings across the entire segment
+    # once instead of launching small per-anchor kernels inside the loop.
+    encoded_traj = _encode_actions(head, trajectory, buckets, action_inputs.embodiment_id)
+    clean_bucket_val = head.num_timestep_buckets - 1
+    clean_buckets_full = None
+    encoded_clean = None
+    if memory_source == "clean_gt" or (
+        memory_source == "supervised_noisy" and any(clean_schedule)
+    ):
+        clean_buckets_full = torch.full(
+            (actions.shape[0],),
+            clean_bucket_val,
+            device=actions.device,
+            dtype=torch.long,
+        )
+        encoded_clean = _encode_actions(
+            head, actions, clean_buckets_full, action_inputs.embodiment_id
+        )
+    registers = (
+        head.ttt_registers.expand(b, -1, -1) if head._ttt_register_count else None
+    )
+
+    dit_outputs, updates = [], []
+    dummy_zero = None
     for index in range(t):
         current_features = {
             key: anchor(value, index) for key, value in features.items()
@@ -585,70 +728,75 @@ def ttt_sequence_forward(model, data: dict, memory: TTTMemory | None = None) -> 
         embodiment = anchor(action_inputs.embodiment_id, index)
         current_valid = valid[:, index : index + 1]
         current_reset = reset if index == 0 else None
-        with phase("supervised_forward"):
-            prediction, candidate, update = _velocity(
-                head,
-                anchor(trajectory, index),
-                anchor(buckets, index),
-                embodiment,
-                current_features,
-                current_state,
-                memory,
-                current_valid,
-                current_reset,
-                active_tokens=active_tokens,
-            )
-        mask = anchor(action_inputs.action_mask, index)
-        errors = F.mse_loss(prediction, anchor(target, index), reduction="none") * mask
-        losses.append(
-            sequence_loss(
-                errors,
-                mask,
-                current_valid,
-                data["supervision"][:, index : index + 1],
-                data["denominator"],
-            )
+        tokens = (
+            [registers, current_state, anchor(encoded_traj, index)]
+            if registers is not None
+            else [current_state, anchor(encoded_traj, index)]
         )
-        if memory_source == "supervised_noisy":
-            use_clean = (
-                (torch.rand(b, device=actions.device) < clean_write_prob)
-                & current_valid[:, 0]
-                if clean_write_prob > 0.0
-                else None
+        with phase("supervised_forward"):
+            dit_out, candidate, update = head.model(
+                hidden_states=torch.cat(tokens, dim=1),
+                encoder_hidden_states=current_features["backbone_features"],
+                timestep=anchor(buckets, index),
+                image_mask=current_features["image_mask"],
+                backbone_attention_mask=current_features["backbone_attention_mask"],
+                memory=memory,
+                anchor_valid=current_valid,
+                reset_mask=current_reset,
+                active_tokens=active_tokens,
+                write_tokens=write_tokens,
             )
-            if use_clean is not None and use_clean.any():
+        dit_outputs.append(dit_out)
+        if memory_source == "supervised_noisy":
+            if clean_schedule[index]:
+                clean_tokens = (
+                    [registers, current_state, anchor(encoded_clean, index)]
+                    if registers is not None
+                    else [current_state, anchor(encoded_clean, index)]
+                )
                 with phase("memory_write"):
-                    clean_candidate, clean_update = _write(
-                        head,
-                        anchor(actions, index),
-                        embodiment,
-                        current_features,
-                        current_state,
-                        memory,
-                        current_valid,
-                        current_reset,
+                    clean_out, clean_candidate, clean_update = head.model(
+                        hidden_states=torch.cat(clean_tokens, dim=1),
+                        encoder_hidden_states=current_features["backbone_features"],
+                        timestep=anchor(clean_buckets_full, index),
+                        image_mask=current_features["image_mask"],
+                        backbone_attention_mask=current_features[
+                            "backbone_attention_mask"
+                        ],
+                        memory=memory,
+                        anchor_valid=current_valid,
+                        reset_mask=current_reset,
                         active_tokens=active_tokens,
+                        write_tokens=write_tokens,
                     )
-                if use_clean.all():
-                    memory, update = clean_candidate, clean_update
-                else:
-                    memory = _choose_memory(candidate, clean_candidate, use_clean)
-                    update = 0.5 * (update + clean_update)
+                # Keep _write attached to autograd with zero numerical effect so
+                # FSDP forward/backward hooks stay aligned across all ranks.
+                term = 0.0 * clean_out.sum()
+                dummy_zero = term if dummy_zero is None else dummy_zero + term
+                memory, update = clean_candidate, clean_update
             else:
                 memory = candidate
         elif memory_source == "clean_gt":
+            clean_tokens = (
+                [registers, current_state, anchor(encoded_clean, index)]
+                if registers is not None
+                else [current_state, anchor(encoded_clean, index)]
+            )
             with phase("memory_write"):
-                memory, update = _write(
-                    head,
-                    anchor(actions, index),
-                    embodiment,
-                    current_features,
-                    current_state,
-                    memory,
-                    current_valid,
-                    current_reset,
+                clean_out, memory, update = head.model(
+                    hidden_states=torch.cat(clean_tokens, dim=1),
+                    encoder_hidden_states=current_features["backbone_features"],
+                    timestep=anchor(clean_buckets_full, index),
+                    image_mask=current_features["image_mask"],
+                    backbone_attention_mask=current_features["backbone_attention_mask"],
+                    memory=memory,
+                    anchor_valid=current_valid,
+                    reset_mask=current_reset,
                     active_tokens=active_tokens,
+                    write_tokens=write_tokens,
                 )
+            term = 0.0 * clean_out.sum()
+            dummy_zero = term if dummy_zero is None else dummy_zero + term
         else:
             policy_noise = torch.stack(
                 [
@@ -674,9 +822,10 @@ def ttt_sequence_forward(model, data: dict, memory: TTTMemory | None = None) -> 
                     current_valid,
                     current_reset,
                     active_tokens=active_tokens,
+                    write_tokens=write_tokens,
                 )
             with phase("memory_write"):
-                memory, update = _write(
+                memory, update, clean_pred = _write(
                     head,
                     predicted.detach(),
                     embodiment,
@@ -686,14 +835,42 @@ def ttt_sequence_forward(model, data: dict, memory: TTTMemory | None = None) -> 
                     current_valid,
                     current_reset,
                     active_tokens=active_tokens,
+                    write_tokens=write_tokens,
+                    return_prediction=True,
                 )
+            term = 0.0 * clean_pred.sum()
+            dummy_zero = term if dummy_zero is None else dummy_zero + term
         updates.append(update)
-    _finite_memory(memory)
-    return {
-        "loss": torch.stack(losses).sum(),
+
+    # Batch action_decoder and sequence_loss across all anchors in the segment.
+    stacked_out = torch.stack(dit_outputs, dim=1).flatten(0, 1)
+    predictions = head.action_decoder(stacked_out, action_inputs.embodiment_id)[
+        :, -head.action_horizon :
+    ]
+    errors = (
+        F.mse_loss(predictions, target, reduction="none") * action_inputs.action_mask
+    )
+    loss = sequence_loss(
+        errors,
+        action_inputs.action_mask,
+        valid,
+        data["supervision"],
+        data["denominator"],
+        validate=not validated_on_cpu,
+    )
+    if dummy_zero is not None:
+        loss = loss + dummy_zero
+    memory_finite = _memory_is_finite(memory)
+    if not validated_on_cpu and memory_finite is not None and not bool(memory_finite.item()):
+        raise FloatingPointError("Non-finite recurrent fast state")
+    result = {
+        "loss": loss,
         "memory": memory,
         "ttt_update_rms": torch.stack(updates).mean(),
     }
+    if memory_finite is not None:
+        result["memory_finite"] = memory_finite
+    return result
 
 
 @torch.no_grad()
@@ -748,6 +925,14 @@ def ttt_predict_actions(
         if model._padding_aware_ttt
         else None
     )
+    write_horizon = getattr(
+        model, "_memory_write_action_horizon", model._memory_action_horizon
+    )
+    write_tokens = (
+        head._ttt_register_count + 1 + write_horizon
+        if active_tokens is not None or write_horizon < head.action_horizon
+        else None
+    )
     actions = _sample_actions(
         head,
         policy_noise,
@@ -758,6 +943,7 @@ def ttt_predict_actions(
         valid,
         reset_mask,
         active_tokens=active_tokens,
+        write_tokens=write_tokens,
     )
     if model._ttt_enabled:
         candidate, update = _write(
@@ -770,6 +956,7 @@ def ttt_predict_actions(
             valid,
             reset_mask,
             active_tokens=active_tokens,
+            write_tokens=write_tokens,
         )
     else:
         candidate, update = None, actions.new_zeros((), dtype=torch.float32)

@@ -109,12 +109,16 @@ class FSDPModelManager:
             self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
 
         fsdp_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
-        mesh_sharding = (
+        normalized_sharding = (
             str(self._cfg.fsdp_config.get("sharding_strategy", "full_shard"))
             .strip()
             .lower()
             .replace("-", "_")
+        )
+        mesh_sharding = (
+            normalized_sharding
             if fsdp_strategy == "fsdp2"
+            or normalized_sharding in {"hybrid_shard", "hybrid_shard_zero2"}
             else "full_shard"
         )
         self._device_mesh = create_device_mesh(

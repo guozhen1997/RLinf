@@ -221,6 +221,156 @@ class TestRoboTTTModules(unittest.TestCase):
         with self.assertRaises(ValueError):
             _resolve_active_tokens(model, head, bad_mask, valid, valid)
 
+    def test_causal_write_tokens_zero_future_action_leakage(self):
+        from gr00t.model.modules.dit import AlternateVLDiT
+
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt import (
+            FastWeightTTT,
+            TTTConfig,
+        )
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt_dit import (
+            TTTDiT,
+            TTTTransformerBlock,
+        )
+
+        # 1) Direct FastWeightTTT check: lookahead tokens [write:active] get readouts
+        #    but have strictly zero gradient into the updated FastState.
+        cfg = TTTConfig(
+            hidden_size=32,
+            num_heads=4,
+            mlp_ratio=2,
+            tokens_per_anchor=12,
+            use_pre_norm=True,
+            compact_active_positions=True,
+            compile_inner=False,
+        )
+        ttt = FastWeightTTT(cfg)
+        x = torch.randn(2, 2, 12, 32, dtype=torch.float32, requires_grad=True)
+        pos = torch.zeros(2, dtype=torch.long)
+        valid = torch.ones(2, 2, dtype=torch.bool)
+        out, state, _ = ttt(x, None, pos, valid, active_tokens=10, write_tokens=6)
+        state_loss = sum(t.square().sum() for t in state)
+        (grad_state,) = torch.autograd.grad(state_loss, x, retain_graph=True)
+        self.assertGreater(float(grad_state[:, :, :6].abs().max()), 0.0)
+        self.assertEqual(float(grad_state[:, :, 6:].abs().max()), 0.0)
+        (grad_out,) = torch.autograd.grad(out[:, :, 6:10].square().sum(), x)
+        self.assertGreater(float(grad_out[:, :, 6:10].abs().max()), 0.0)
+
+        # 2) Multi-layer AlternateVLDiT check (cross-attn + self-attn + cross-attn +
+        #    self-attn): block-causal self-attention prevents lookahead tokens from
+        #    leaking into prefix tokens and into any layer's FastWeightTTT state.
+        dit = AlternateVLDiT(
+            num_attention_heads=4,
+            attention_head_dim=8,
+            output_dim=32,
+            num_layers=4,
+            dropout=0.0,
+            cross_attention_dim=32,
+            norm_type="ada_norm",
+            interleave_self_attention=True,
+            attend_text_every_n_blocks=1,
+        )
+        dit.__class__ = TTTDiT
+        dit._ttt_enabled = True
+        for block in dit.transformer_blocks:
+            block.__class__ = TTTTransformerBlock
+            block.ttt = FastWeightTTT(cfg)
+
+        hidden = torch.randn(2, 12, 32, dtype=torch.float32, requires_grad=True)
+        enc = torch.randn(2, 6, 32, dtype=torch.float32)
+        t_step = torch.tensor([10, 20], dtype=torch.long)
+        img_mask = torch.tensor([[True, True, True, False, False, False]] * 2)
+        bb_mask = torch.ones(2, 6, dtype=torch.bool)
+        anchor_valid = torch.ones(2, 1, dtype=torch.bool)
+        pred, memory, _ = dit(
+            hidden,
+            enc,
+            timestep=t_step,
+            image_mask=img_mask,
+            backbone_attention_mask=bb_mask,
+            memory=None,
+            anchor_valid=anchor_valid,
+            active_tokens=10,
+            write_tokens=6,
+        )
+        mem_loss = sum(
+            tensor.square().sum() for layer in memory.layers for tensor in layer
+        )
+        (grad_mem,) = torch.autograd.grad(mem_loss, hidden, retain_graph=True)
+        self.assertGreater(float(grad_mem[:, :6].abs().max()), 0.0)
+        self.assertEqual(float(grad_mem[:, 6:].abs().max()), 0.0)
+        (grad_pred,) = torch.autograd.grad(pred[:, 6:10].square().sum(), hidden)
+        self.assertGreater(float(grad_pred[:, 6:10].abs().max()), 0.0)
+        self.assertGreater(float(grad_pred[:, :6].abs().max()), 0.0)
+
+    def test_system_optimizations_preserve_state_dict_and_numerics(self):
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt import (
+            FastWeightTTT,
+            TTTConfig,
+            TTTMemory,
+            memory_state_rms,
+        )
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt_dit import (
+            _memory_is_finite,
+            sequence_loss,
+        )
+
+        cfg = TTTConfig(
+            hidden_size=32,
+            num_heads=4,
+            mlp_ratio=2,
+            tokens_per_anchor=12,
+            use_pre_norm=True,
+            compact_active_positions=True,
+            compile_inner=False,
+        )
+        ttt = FastWeightTTT(cfg)
+        keys_before = set(ttt.state_dict().keys())
+        x = torch.randn(2, 2, 12, 32, dtype=torch.float32)
+        pos = torch.zeros(2, dtype=torch.long)
+        valid = torch.ones(2, 2, dtype=torch.bool)
+        _, state, _ = ttt(x, None, pos, valid, active_tokens=10, write_tokens=6)
+        # Non-persistent caches must never pollute checkpoint state_dict keys.
+        self.assertEqual(set(ttt.state_dict().keys()), keys_before)
+
+        mem = TTTMemory((state,), torch.tensor([2, 2], dtype=torch.long))
+        ref_rms = (
+            sum(float(t.detach().float().square().sum().item()) for t in state)
+            / sum(t.numel() for t in state)
+        ) ** 0.5
+        self.assertAlmostEqual(memory_state_rms(mem), ref_rms, places=6)
+        self.assertTrue(bool(_memory_is_finite(mem).item()))
+
+        bad_state = type(state)(
+            state.w1.clone(), state.b1.clone(), state.w2.clone(), state.b2.clone()
+        )
+        bad_state.w1[0, 0, 0, 0] = float("nan")
+        bad_mem = TTTMemory((bad_state,), torch.tensor([2, 2], dtype=torch.long))
+        self.assertFalse(bool(_memory_is_finite(bad_mem).item()))
+
+        # Batched sequence_loss matches per-anchor summed sequence_loss.
+        b, t = 2, 4
+        action_loss = torch.rand(b * t, 16, 12)
+        action_mask = torch.ones(b * t, 16, 12)
+        anchor_valid = torch.tensor([[True, True, True, False], [True, True, True, True]])
+        supervision = anchor_valid.clone()
+        denom = torch.tensor([3.5, 3.5])
+        batched = sequence_loss(
+            action_loss, action_mask, anchor_valid, supervision, denom, validate=False
+        )
+        per_anchor_sum = sum(
+            sequence_loss(
+                action_loss.reshape(b, t, 16, 12)[:, i],
+                action_mask.reshape(b, t, 16, 12)[:, i],
+                anchor_valid[:, i : i + 1],
+                supervision[:, i : i + 1],
+                denom,
+                validate=True,
+            )
+            for i in range(t)
+        )
+        self.assertAlmostEqual(float(batched), float(per_anchor_sum), places=6)
+
     def test_robocasa365_io_converters(self):
         from rlinf.models.embodiment.gr00t.simulation_io import (
             ACTION_CONVERSION_N1D7,

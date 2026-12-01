@@ -98,6 +98,9 @@ class FSDPRoboTTTSftWorker(FSDPVlaSftWorker):
         self._skip_trailing_empty_segments = bool(
             self.cfg.actor.model.get("skip_trailing_empty_segments", True)
         )
+        tf32_precision = self.cfg.actor.model.get("tf32_matmul_precision", "high")
+        if tf32_precision:
+            torch.set_float32_matmul_precision(str(tf32_precision))
         super().init_worker()
 
     def _prepare_batch_denominator(self, batch: dict) -> dict:
@@ -121,6 +124,34 @@ class FSDPRoboTTTSftWorker(FSDPVlaSftWorker):
             ),
         }
 
+    def _validate_sequence_batch_on_cpu(self, batch: dict, active_length: int) -> None:
+        """Validate masks and denominators once on CPU to avoid per-segment GPU syncs."""
+        anchor_valid = batch["anchor_valid"][:, :active_length]
+        supervision = batch["supervision"][:, :active_length]
+        denominator = batch["denominator"]
+        if not bool((denominator > 0).all()):
+            raise ValueError(
+                "Every sequence must have a positive supervision denominator"
+            )
+        b, total_len = batch["anchor_valid"].shape
+        action_mask = batch["action_mask"].reshape(
+            b, total_len, *batch["action_mask"].shape[1:]
+        )[:, :active_length]
+        action_valid = action_mask.bool().any(dim=-1)
+        selected = anchor_valid & supervision
+        if bool((selected & ~action_valid.any(dim=-1)).any()):
+            raise ValueError("Supervised anchors must contain valid actions")
+        if bool(self.cfg.actor.model.get("padding_aware_ttt", True)) and bool(
+            self.cfg.actor.model.rl_head_config.get("use_ttt", False)
+        ):
+            horizon = int(self.cfg.actor.model.get("memory_action_horizon", 16))
+            if bool(anchor_valid.any()) and bool(
+                action_valid[anchor_valid, horizon:].any()
+            ):
+                raise ValueError(
+                    "action_mask supervises steps beyond configured memory_action_horizon"
+                )
+
     def _forward_backward_sequence(
         self, batch: dict, *, is_last_micro_batch: bool, backward_scale: float
     ) -> dict:
@@ -138,13 +169,16 @@ class FSDPRoboTTTSftWorker(FSDPVlaSftWorker):
             self.device,
             skip_trailing_empty=self._skip_trailing_empty_segments,
         )
+        self._validate_sequence_batch_on_cpu(batch, active_length)
         use_ttt = bool(self.cfg.actor.model.rl_head_config.get("use_ttt", False))
         memory = None
-        total_loss = 0.0
-        updates = []
+        total_loss = torch.zeros((), device=self.device, dtype=torch.float32)
+        all_finite = torch.ones((), device=self.device, dtype=torch.bool)
+        updates: list[torch.Tensor] = []
         for start in range(0, active_length, segment_length):
             end = start + segment_length
             segment = slice_sequence_segment(batch, start, end, self.device)
+            segment["validated_on_cpu"] = True
             if use_ttt:
                 segment["policy_noise_seed"] = sequence_policy_seeds(
                     batch, start, end, int(self.cfg.actor.seed), self.device
@@ -157,27 +191,34 @@ class FSDPRoboTTTSftWorker(FSDPVlaSftWorker):
                         forward_type=ForwardType.SFT, data=segment, **kwargs
                     )
                 loss = output["loss"]
-                finite = torch.isfinite(loss.detach()).to(torch.int32)
-                if torch.distributed.is_initialized():
-                    torch.distributed.all_reduce(
-                        finite, op=torch.distributed.ReduceOp.MIN
-                    )
-                if not finite.item():
-                    raise FloatingPointError(
-                        "Non-finite RoboTTT sequence loss; optimizer not stepped"
-                    )
+                all_finite = all_finite & torch.isfinite(loss.detach())
+                mem_finite = output.get("memory_finite")
+                if mem_finite is not None:
+                    all_finite = all_finite & mem_finite
                 self.grad_scaler.scale(loss * backward_scale).backward()
             if use_ttt:
                 if output.get("memory") is None:
                     raise RuntimeError("TTT forward must return its candidate memory")
                 memory = output["memory"].detach()
-                updates.append(float(output["ttt_update_rms"].detach()))
-            total_loss += loss.detach().item()
+                updates.append(output["ttt_update_rms"].detach())
+            total_loss = total_loss + loss.detach().float()
+
+        # Single end-of-sequence finiteness barrier before optimizer_step().
+        finite_int = all_finite.to(torch.int32)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(finite_int, op=torch.distributed.ReduceOp.MIN)
+        if not bool(finite_int.item()):
+            raise FloatingPointError(
+                "Non-finite RoboTTT sequence loss or fast state; optimizer not stepped"
+            )
+        mean_update = (
+            float(torch.stack(updates).mean().item()) if updates else 0.0
+        )
         return {
-            "loss": total_loss,
-            "valid_anchors": float(batch["anchor_valid"].sum().item()),
+            "loss": float(total_loss.item()),
+            "valid_anchors": float(batch["anchor_valid"].sum().item()) / max(1, b),
             "active_length": float(active_length),
-            "ttt_update_rms": sum(updates) / len(updates) if updates else 0.0,
+            "ttt_update_rms": mean_update,
             "ttt_state_rms": memory_state_rms(memory) if use_ttt else 0.0,
         }
 

@@ -258,5 +258,15 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
 
     if is_sft_like and cfg.get("gradient_checkpointing", False):
         _enable_sequence_gradient_checkpointing(model)
+    elif getattr(model, "_ttt_enabled", False):
+        no_split = [
+            "Qwen3VLTextDecoderLayer",
+            "Qwen3VLVisionBlock",
+        ]
+        if cfg.get("fsdp_wrap_dit_blocks", True):
+            no_split.append("TTTTransformerBlock")
+        model._no_split_modules = no_split
+        model.config.no_split_modules = no_split
+        model.config._no_split_modules = no_split
 
     return model

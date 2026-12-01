@@ -28,6 +28,7 @@
 
 import functools
 import math
+import os
 import warnings
 from enum import Enum
 from typing import ContextManager, Iterable, Optional, Union
@@ -104,6 +105,22 @@ def create_device_mesh(
         return init_device_mesh(
             Worker.torch_device_type,
             mesh_shape=(world_size, 1),
+            mesh_dim_names=("ddp", "fsdp"),
+        )
+    if normalized in {"hybrid_shard", "hybrid_shard_zero2"}:
+        local_size = int(
+            os.environ.get("NODE_LOCAL_WORLD_SIZE")
+            or os.environ.get("LOCAL_WORLD_SIZE")
+            or world_size
+        )
+        if local_size < 1 or world_size % local_size != 0:
+            raise ValueError(
+                f"{normalized} requires world_size ({world_size}) divisible by "
+                f"intra-node local_world_size ({local_size})"
+            )
+        return init_device_mesh(
+            Worker.torch_device_type,
+            mesh_shape=(world_size // local_size, local_size),
             mesh_dim_names=("ddp", "fsdp"),
         )
     return init_device_mesh(
@@ -997,6 +1014,7 @@ def get_sharding_strategy(strategy_str: str) -> ShardingStrategy:
         "full_shard": ShardingStrategy.FULL_SHARD,
         "shard_grad_op": ShardingStrategy.SHARD_GRAD_OP,
         "hybrid_shard": ShardingStrategy.HYBRID_SHARD,
+        "hybrid_shard_zero2": ShardingStrategy._HYBRID_SHARD_ZERO2,
         "no_shard": ShardingStrategy.NO_SHARD,
     }
     assert strategy_str in SHARDING_STRATEGIES, (

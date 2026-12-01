@@ -58,16 +58,16 @@ class TTTMemory(NamedTuple):
 
 
 def memory_state_rms(memory: TTTMemory | None) -> float:
-    """Compute detached RMS magnitude of all fast-weight tensors for diagnostics."""
+    """Compute detached RMS magnitude of all fast-weight tensors with a single sync."""
     if memory is None or not memory.layers:
         return 0.0
-    sq_sum = 0.0
-    numel = 0
-    for layer in memory.layers:
-        for tensor in layer:
-            sq_sum += float(tensor.detach().float().square().sum().item())
-            numel += tensor.numel()
-    return (sq_sum / max(1, numel)) ** 0.5
+    tensors = [tensor.detach() for layer in memory.layers for tensor in layer]
+    numel = sum(tensor.numel() for tensor in tensors)
+    if numel == 0:
+        return 0.0
+    norms = torch._foreach_norm(tensors)
+    sq_sum = torch.stack([n.float().square() for n in norms]).sum()
+    return float((sq_sum / numel).sqrt().item())
 
 
 @dataclass(frozen=True)
@@ -224,11 +224,19 @@ compiled_scan_update_elastic = torch.compile(
 )
 
 
-def token_positions(position: Tensor, valid: Tensor, slots: int, mode: str) -> Tensor:
+def token_positions(
+    position: Tensor,
+    valid: Tensor,
+    slots: int,
+    mode: str,
+    *,
+    anchor_stride: int | None = None,
+) -> Tensor:
+    stride = slots if anchor_stride is None else anchor_stride
     anchor = position[:, None] + valid.long().cumsum(1) - valid.long()
     slot = torch.arange(slots, device=position.device)
     if mode == "flattened":
-        return anchor[..., None] * slots + slot
+        return anchor[..., None] * stride + slot
     if mode == "shared_temporal":
         return anchor[..., None].expand(-1, -1, slots)
     if mode == "slot_only":
@@ -236,14 +244,100 @@ def token_positions(position: Tensor, valid: Tensor, slots: int, mode: str) -> T
     raise ValueError(mode)
 
 
-def rotary(x: Tensor, positions: Tensor, theta: float) -> Tensor:
+def rotary(
+    x: Tensor,
+    positions: Tensor,
+    theta: float,
+    *,
+    inv_freq: Tensor | None = None,
+) -> Tensor:
     """Official half-split rotation; x [B,T,H,M,D]."""
     d = x.shape[-1]
-    inv = theta ** (-torch.arange(0, d, 2, device=x.device, dtype=x.dtype) / d)
+    inv = (
+        theta ** (-torch.arange(0, d, 2, device=x.device, dtype=x.dtype) / d)
+        if inv_freq is None
+        else inv_freq
+    )
     angles = positions.to(x.dtype)[..., None] * inv
     angles = torch.cat((angles, angles), -1).unsqueeze(2)
     a, b = x.chunk(2, -1)
     return x * angles.cos() + torch.cat((-b, a), -1) * angles.sin()
+
+
+def _ttt_body(
+    x_active: Tensor,
+    state: FastState,
+    anchor_init: FastState | None,
+    q_positions: Tensor,
+    valid: Tensor,
+    inv_freq: Tensor,
+    prefix_recip: Tensor,
+    prefix_idx: Tensor,
+    pre_norm_w: Tensor | None,
+    pre_norm_b: Tensor | None,
+    q_w: Tensor,
+    k_w: Tensor,
+    v_w: Tensor,
+    lr_w: Tensor,
+    lr_b: Tensor,
+    token_bias: Tensor,
+    gamma: Tensor,
+    beta: Tensor,
+    post_norm_w: Tensor,
+    post_norm_b: Tensor,
+    o_w: Tensor,
+    gate: Tensor,
+    num_heads: int,
+    write: int,
+    pad_right: int,
+    base_lr: float,
+    decay: float,
+) -> tuple[Tensor, FastState, Tensor]:
+    b, t, active, width = x_active.shape
+    head_dim = width // num_heads
+    x = x_active.float()
+    if pre_norm_w is not None:
+        x = F.layer_norm(x, (width,), pre_norm_w, pre_norm_b, 1e-6)
+    x_write = x[:, :, :write]
+    q = F.linear(x, q_w).reshape(b, t, active, num_heads, head_dim).transpose(2, 3)
+    k = F.linear(x_write, k_w).reshape(b, t, write, num_heads, head_dim).transpose(2, 3)
+    v = F.linear(x_write, v_w).reshape(b, t, write, num_heads, head_dim).transpose(2, 3)
+    lr_logits = F.linear(x_write, lr_w, lr_b)
+
+    q = rotary(q, q_positions, 0.0, inv_freq=inv_freq)
+    k = rotary(k, q_positions[..., :write], 0.0, inv_freq=inv_freq)
+    target = v - k
+    key_lr = lr_logits.sigmoid().permute(0, 1, 3, 2).unsqueeze(-2) * (
+        base_lr / head_dim
+    )
+    prefix = (prefix_recip + token_bias[prefix_idx]).clamp_min(0)
+    eta = prefix.reshape(1, 1, 1, active, 1) * key_lr
+    initial = state
+    if decay > 0.0:
+        readout, state = scan_update_elastic(
+            state, anchor_init, q, k, target, eta, gamma, beta, valid, decay
+        )
+    else:
+        readout, state = scan_update(state, q, k, target, eta, gamma, beta, valid)
+    readout = readout.transpose(2, 3).reshape(b, t, active, width)
+    update_rms = (
+        sum(
+            (a.detach() - z.detach()).square().sum()
+            for a, z in zip(state, initial)
+        )
+        / sum(a.numel() for a in state)
+    ).sqrt()
+    output = (
+        F.linear(F.layer_norm(readout, (width,), post_norm_w, post_norm_b, 1e-6), o_w)
+        * gate.tanh()
+    )
+    output = output * valid[..., None, None]
+    if pad_right > 0:
+        output = F.pad(output, (0, 0, 0, pad_right))
+    return output, state, update_rms
+
+
+compiled_ttt_body = torch.compile(_ttt_body, fullgraph=True, dynamic=False)
 
 
 class FastWeightTTT(nn.Module):
@@ -275,13 +369,43 @@ class FastWeightTTT(nn.Module):
         self.post_norm = nn.LayerNorm(config.hidden_size, eps=1e-6)
         # RoboTTT Eq. (3): alpha is a vector in R^d, one value per channel.
         self.gate = nn.Parameter(torch.full((config.hidden_size,), config.gate_init))
+        # Non-persistent caches keep checkpoint state_dict() bit-identical.
+        self._fp32_verified = False
+        self._inv_freq_cache: dict[torch.device, Tensor] = {}
+        self._prefix_cache: dict[tuple[int, int, torch.device], tuple[Tensor, Tensor]] = {}
 
     def _require_fp32_parameters(self) -> None:
+        if self._fp32_verified and self.w1.dtype == torch.float32:
+            return
         if any(parameter.dtype != torch.float32 for parameter in self.parameters()):
+            self._fp32_verified = False
             raise TypeError(
                 "FastWeightTTT requires FP32 parameters; converting quantized "
                 "initial weights back to FP32 does not restore their precision"
             )
+        self._fp32_verified = True
+
+    def _get_inv_freq(self, device: torch.device) -> Tensor:
+        inv = self._inv_freq_cache.get(device)
+        if inv is None:
+            d = self.config.hidden_size // self.config.num_heads
+            inv = self.config.rope_theta ** (
+                -torch.arange(0, d, 2, device=device, dtype=torch.float32) / d
+            )
+            self._inv_freq_cache[device] = inv
+        return inv
+
+    def _get_prefix_tensors(
+        self, active: int, write: int, device: torch.device
+    ) -> tuple[Tensor, Tensor]:
+        key = (active, write, device)
+        cached = self._prefix_cache.get(key)
+        if cached is None:
+            prefix_idx = torch.arange(active, device=device).clamp_max(write - 1)
+            prefix_recip = (prefix_idx + 1).to(torch.float32).reciprocal()
+            cached = (prefix_idx, prefix_recip)
+            self._prefix_cache[key] = cached
+        return cached
 
     def initial_state(self, batch: int) -> FastState:
         self._require_fp32_parameters()
@@ -302,6 +426,7 @@ class FastWeightTTT(nn.Module):
         reset: Tensor | None = None,
         *,
         active_tokens: int | None = None,
+        write_tokens: int | None = None,
     ) -> tuple[Tensor, FastState, Tensor]:
         self._require_fp32_parameters()
         if incoming is not None and any(p.dtype != torch.float32 for p in incoming):
@@ -317,19 +442,13 @@ class FastWeightTTT(nn.Module):
             raise ValueError(
                 "active_tokens must be an integer in [1, tokens_per_anchor]"
             )
+        write = active if write_tokens is None else write_tokens
+        if type(write) is not int or not 1 <= write <= active:
+            raise ValueError(
+                "write_tokens must be an integer in [1, active_tokens]"
+            )
         input_dtype = x.dtype
         with torch.autocast(x.device.type, enabled=False):
-            x = x[:, :, :active].float()
-            if self.pre_norm is not None:
-                x = self.pre_norm(x)
-
-            def project(layer):
-                return layer(x).reshape(b, t, active, cfg.num_heads, -1).transpose(2, 3)
-
-            q, k, v = (
-                project(layer) for layer in (self.q_proj, self.k_proj, self.v_proj)
-            )
-            lr_logits = self.lr_proj(x)
             anchor_init = (
                 self.initial_state(b)
                 if incoming is None or reset is not None or cfg.fast_weight_decay > 0.0
@@ -338,62 +457,44 @@ class FastWeightTTT(nn.Module):
             state = anchor_init if incoming is None else incoming
             if reset is not None:
                 state = choose_rows(state, anchor_init, reset)
-            initial = state
 
-            # Use compact active token stride by default to prevent dead RoPE gaps.
-            position_slots = active if cfg.compact_active_positions else m
-            positions = token_positions(
-                position, valid, position_slots, cfg.position_mode
-            )[..., :active]
-            q, k = (rotary(p, positions, cfg.rope_theta) for p in (q, k))
-            target = v - k
-            key_lr = lr_logits.sigmoid().permute(0, 1, 3, 2).unsqueeze(-2) * (
-                cfg.base_lr / k.shape[-1]
+            # Compact stride advances by write_tokens so written memories stay
+            # contiguous across anchors while lookahead tokens [write:active]
+            # read without advancing or polluting the fast weights.
+            anchor_stride = write if cfg.compact_active_positions else m
+            q_positions = token_positions(
+                position, valid, active, cfg.position_mode, anchor_stride=anchor_stride
             )
-            prefix = (
-                torch.arange(
-                    1, active + 1, device=x.device, dtype=torch.float32
-                ).reciprocal()
-                + self.token_bias[:active]
-            ).clamp_min(0)
-            eta = prefix.reshape(1, 1, 1, active, 1) * key_lr
-            if cfg.fast_weight_decay > 0.0:
-                scan = (
-                    compiled_scan_update_elastic
-                    if cfg.compile_inner and x.is_cuda
-                    else scan_update_elastic
-                )
-                readout, state = scan(
-                    state,
-                    anchor_init,
-                    q,
-                    k,
-                    target,
-                    eta,
-                    self.gamma,
-                    self.beta,
-                    valid,
-                    cfg.fast_weight_decay,
-                )
-            else:
-                scan = (
-                    compiled_scan_update
-                    if cfg.compile_inner and x.is_cuda
-                    else scan_update
-                )
-                readout, state = scan(
-                    state, q, k, target, eta, self.gamma, self.beta, valid
-                )
-            readout = readout.transpose(2, 3).reshape(b, t, active, width)
-            # Diagnostic is detached and checkpoint-safe; never repairs state.
-            update_rms = (
-                sum(
-                    (a.detach() - z.detach()).square().sum()
-                    for a, z in zip(state, initial)
-                )
-                / sum(a.numel() for a in state)
-            ).sqrt()
-            output = self.o_proj(self.post_norm(readout)) * self.gate.tanh()
-            output = output * valid[..., None, None]
-            output = F.pad(output, (0, 0, 0, m - active))
+            inv_freq = self._get_inv_freq(x.device)
+            prefix_idx, prefix_recip = self._get_prefix_tensors(active, write, x.device)
+            body = compiled_ttt_body if cfg.compile_inner and x.is_cuda else _ttt_body
+            output, state, update_rms = body(
+                x[:, :, :active],
+                state,
+                anchor_init,
+                q_positions,
+                valid,
+                inv_freq,
+                prefix_recip,
+                prefix_idx,
+                None if self.pre_norm is None else self.pre_norm.weight,
+                None if self.pre_norm is None else self.pre_norm.bias,
+                self.q_proj.weight,
+                self.k_proj.weight,
+                self.v_proj.weight,
+                self.lr_proj.weight,
+                self.lr_proj.bias,
+                self.token_bias,
+                self.gamma,
+                self.beta,
+                self.post_norm.weight,
+                self.post_norm.bias,
+                self.o_proj.weight,
+                self.gate,
+                cfg.num_heads,
+                write,
+                m - active,
+                cfg.base_lr,
+                cfg.fast_weight_decay,
+            )
         return output.to(input_dtype), state, update_rms

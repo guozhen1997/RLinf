@@ -118,6 +118,7 @@ def build_gr00t_sft_dataloader(
 
     Serves as the single-step GR00T N1.7 SFT baseline (RLinf PR #1861).
     """
+    from gr00t.configs.data.embodiment_configs import MODALITY_CONFIGS
     from gr00t.data.dataset.sharded_mixture_dataset import ShardedMixtureDataset
     from gr00t.data.dataset.sharded_single_step_dataset import ShardedSingleStepDataset
     from gr00t.data.embodiment_tags import EmbodimentTag
@@ -178,7 +179,8 @@ def build_gr00t_sft_dataloader(
         else:
             if rank == 0:
                 generate_stats(path)
-                generate_rel_stats(path, tag)
+                if tag.value in MODALITY_CONFIGS:
+                    generate_rel_stats(path, tag)
             if torch.distributed.is_initialized():
                 torch.distributed.barrier()
             dataset = ShardedSingleStepDataset(
