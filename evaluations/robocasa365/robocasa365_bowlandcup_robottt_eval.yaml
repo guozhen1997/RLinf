@@ -75,6 +75,7 @@ rollout:
     model_path: /path/to/checkpoints/global_step_10000
     backbone_model_path: /path/to/Cosmos-Reason2-2B
     precision: bf16
+    is_lora: false
     embodiment_tag: new_embodiment
     obs_converter_type: robocasa365
     action_dim: 12
@@ -85,6 +86,7 @@ rollout:
     clean_write_probability: 0.2
     padding_aware_ttt: true
     memory_action_horizon: 16
+    memory_write_action_horizon: 8
     mask_padded_action_dims: true
     ttt_memory_mode: carry
     rl_head_config:
@@ -102,7 +104,7 @@ rollout:
         o_proj_std: 0.02
         rope_theta: 10000.0
         position_mode: flattened
-        compile_inner: true
+        compile_inner: false
         use_pre_norm: true
         compact_active_positions: true
         fast_weight_decay: 0.0

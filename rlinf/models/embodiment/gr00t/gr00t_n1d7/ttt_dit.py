@@ -299,11 +299,23 @@ def _install_ttt(model, cfg) -> None:
     model._ttt_rollout = TTTRolloutState(model, mode=memory_mode) if enabled else None
 
 
-def keep_ttt_fp32(model: nn.Module) -> None:
-    """Ensure FastWeightTTT parameters remain FP32 after casting base weights."""
-    for module in model.modules():
-        if isinstance(module, FastWeightTTT):
-            module.float()
+def cast_model_preserving_ttt_fp32(model: nn.Module, dtype: torch.dtype) -> None:
+    """Cast base tensors without rounding FP32 FastWeightTTT weights.
+
+    Args:
+        model: Model before optimizer or distributed wrapping.
+        dtype: Compute dtype for floating tensors outside FastWeightTTT.
+    """
+    if isinstance(model, FastWeightTTT):
+        model.float()
+        return
+    for child in model.children():
+        cast_model_preserving_ttt_fp32(child, dtype)
+    # Non-recursive conversion leaves already handled TTT subtrees untouched.
+    model._apply(
+        lambda tensor: tensor.to(dtype) if tensor.is_floating_point() else tensor,
+        recurse=False,
+    )
 
 
 def sequence_loss(

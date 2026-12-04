@@ -240,11 +240,12 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
     finally:
         restore_npu_patches(Patcher, npu_patch_state)
 
-    model.to(torch_dtype)
     if getattr(model, "_ttt_installed", False):
-        from .ttt_dit import keep_ttt_fp32
+        from .ttt_dit import cast_model_preserving_ttt_fp32
 
-        keep_ttt_fp32(model)
+        cast_model_preserving_ttt_fp32(model, torch_dtype)
+    else:
+        model.to(torch_dtype)
 
     if is_sft_like:
         model.backbone.model.register_forward_pre_hook(

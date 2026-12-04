@@ -1139,9 +1139,10 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
     ) -> tuple[dict[str, Any], dict[str, Any], bool]:
         """Convert raw env observations into batched GR00T processor inputs."""
         env_obs = dict(env_obs)
-        # Here we have a source causing tiny inference-training inconsistency,
-        # force convert the state to bf16 then back to float32 to reproduce the info loss in training.
-        env_obs["states"] = env_obs["states"].to(torch.bfloat16)
+        # Sequence training normalizes raw FP32 states before the model dtype cast.
+        # Keep the existing pre-normalization quantization for the RL-only path.
+        if not getattr(self, "_ttt_installed", False):
+            env_obs["states"] = env_obs["states"].to(torch.bfloat16)
         env_obs["states"] = env_obs["states"].cpu().float()
 
         observations = self.obs_convert_fn(env_obs)
