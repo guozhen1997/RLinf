@@ -82,8 +82,8 @@ class TTTConfig:
     rope_theta: float = 10000.0
     position_mode: str = "flattened"
     compile_inner: bool = False
-    use_pre_norm: bool = True
-    compact_active_positions: bool = True
+    use_pre_norm: bool = False
+    compact_active_positions: bool = False
     fast_weight_decay: float = 0.0
 
     def __post_init__(self):
@@ -217,10 +217,83 @@ def scan_update_elastic(
     return torch.stack(outputs, 1), state
 
 
+def scan_update_with_diagnostics(
+    state: FastState,
+    q: Tensor,
+    k: Tensor,
+    target: Tensor,
+    eta: Tensor,
+    gamma: Tensor,
+    beta: Tensor,
+    valid: Tensor,
+) -> tuple[Tensor, FastState, Tensor]:
+    """Keep per-anchor updates and diagnostics while batching spatial operations."""
+    outputs, updates = [], []
+    for i in range(q.shape[1]):
+        previous = state
+        readout, candidate = dual_update(
+            state, q[:, i], k[:, i], target[:, i], eta[:, i], gamma, beta
+        )
+        state = choose_rows(state, candidate, valid[:, i])
+        updates.append(
+            (
+                sum(
+                    (a.detach() - z.detach()).square().sum()
+                    for a, z in zip(state, previous)
+                )
+                / sum(a.numel() for a in state)
+            ).sqrt()
+        )
+        outputs.append(readout)
+    return torch.stack(outputs, 1), state, torch.stack(updates).mean()
+
+
+def scan_update_elastic_with_diagnostics(
+    state: FastState,
+    anchor_init: FastState,
+    q: Tensor,
+    k: Tensor,
+    target: Tensor,
+    eta: Tensor,
+    gamma: Tensor,
+    beta: Tensor,
+    valid: Tensor,
+    decay: float,
+) -> tuple[Tensor, FastState, Tensor]:
+    """Scan recurrent anchors with elastic decay and per-anchor diagnostics."""
+    outputs, updates = [], []
+    for i in range(q.shape[1]):
+        previous = state
+        readout, candidate = dual_update(
+            state, q[:, i], k[:, i], target[:, i], eta[:, i], gamma, beta
+        )
+        decayed = FastState(
+            *(c - decay * (s - w0) for c, s, w0 in zip(candidate, state, anchor_init))
+        )
+        state = choose_rows(state, decayed, valid[:, i])
+        updates.append(
+            (
+                sum(
+                    (a.detach() - z.detach()).square().sum()
+                    for a, z in zip(state, previous)
+                )
+                / sum(a.numel() for a in state)
+            ).sqrt()
+        )
+        outputs.append(readout)
+    return torch.stack(outputs, 1), state, torch.stack(updates).mean()
+
+
 # Compilation caches kernels, never sequence state. Eager is the reference path.
 compiled_scan_update = torch.compile(scan_update, fullgraph=True, dynamic=False)
 compiled_scan_update_elastic = torch.compile(
     scan_update_elastic, fullgraph=True, dynamic=False
+)
+compiled_scan_with_diagnostics = torch.compile(
+    scan_update_with_diagnostics, fullgraph=True, dynamic=False
+)
+compiled_scan_elastic_with_diagnostics = torch.compile(
+    scan_update_elastic_with_diagnostics, fullgraph=True, dynamic=False
 )
 
 
@@ -292,41 +365,49 @@ def _ttt_body(
     pad_right: int,
     base_lr: float,
     decay: float,
+    compile_inner: bool = False,
 ) -> tuple[Tensor, FastState, Tensor]:
     b, t, active, width = x_active.shape
     head_dim = width // num_heads
     x = x_active.float()
     if pre_norm_w is not None:
         x = F.layer_norm(x, (width,), pre_norm_w, pre_norm_b, 1e-6)
-    x_write = x[:, :, :write]
+    x_write = x if write == active else x[:, :, :write]
     q = F.linear(x, q_w).reshape(b, t, active, num_heads, head_dim).transpose(2, 3)
     k = F.linear(x_write, k_w).reshape(b, t, write, num_heads, head_dim).transpose(2, 3)
     v = F.linear(x_write, v_w).reshape(b, t, write, num_heads, head_dim).transpose(2, 3)
     lr_logits = F.linear(x_write, lr_w, lr_b)
 
     q = rotary(q, q_positions, 0.0, inv_freq=inv_freq)
-    k = rotary(k, q_positions[..., :write], 0.0, inv_freq=inv_freq)
+    k = rotary(
+        k, q_positions if write == active else q_positions[..., :write], 0.0, inv_freq=inv_freq
+    )
     target = v - k
     key_lr = lr_logits.sigmoid().permute(0, 1, 3, 2).unsqueeze(-2) * (
         base_lr / head_dim
     )
     prefix = (prefix_recip + token_bias[prefix_idx]).clamp_min(0)
     eta = prefix.reshape(1, 1, 1, active, 1) * key_lr
-    initial = state
+    use_compiled = compile_inner and x.is_cuda and not torch.compiler.is_compiling()
     if decay > 0.0:
-        readout, state = scan_update_elastic(
+        scan_fn = (
+            compiled_scan_elastic_with_diagnostics
+            if use_compiled
+            else scan_update_elastic_with_diagnostics
+        )
+        readout, state, update_rms = scan_fn(
             state, anchor_init, q, k, target, eta, gamma, beta, valid, decay
         )
     else:
-        readout, state = scan_update(state, q, k, target, eta, gamma, beta, valid)
-    readout = readout.transpose(2, 3).reshape(b, t, active, width)
-    update_rms = (
-        sum(
-            (a.detach() - z.detach()).square().sum()
-            for a, z in zip(state, initial)
+        scan_fn = (
+            compiled_scan_with_diagnostics
+            if use_compiled
+            else scan_update_with_diagnostics
         )
-        / sum(a.numel() for a in state)
-    ).sqrt()
+        readout, state, update_rms = scan_fn(
+            state, q, k, target, eta, gamma, beta, valid
+        )
+    readout = readout.transpose(2, 3).reshape(b, t, active, width)
     output = (
         F.linear(F.layer_norm(readout, (width,), post_norm_w, post_norm_b, 1e-6), o_w)
         * gate.tanh()
@@ -335,9 +416,6 @@ def _ttt_body(
     if pad_right > 0:
         output = F.pad(output, (0, 0, 0, pad_right))
     return output, state, update_rms
-
-
-compiled_ttt_body = torch.compile(_ttt_body, fullgraph=True, dynamic=False)
 
 
 class FastWeightTTT(nn.Module):
@@ -467,8 +545,7 @@ class FastWeightTTT(nn.Module):
             )
             inv_freq = self._get_inv_freq(x.device)
             prefix_idx, prefix_recip = self._get_prefix_tensors(active, write, x.device)
-            body = compiled_ttt_body if cfg.compile_inner and x.is_cuda else _ttt_body
-            output, state, update_rms = body(
+            output, state, update_rms = _ttt_body(
                 x[:, :, :active],
                 state,
                 anchor_init,
@@ -496,5 +573,6 @@ class FastWeightTTT(nn.Module):
                 m - active,
                 cfg.base_lr,
                 cfg.fast_weight_decay,
+                cfg.compile_inner,
             )
         return output.to(input_dtype), state, update_rms

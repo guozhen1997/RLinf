@@ -1,9 +1,9 @@
 # RoboTTT sequence SFT on RoboCasa365 BowlAndCup (built on RLinf PR #1861 GR00T SFT).
-# Key fixes over the legacy Sequence32/stride16 implementation:
-#   - stride=8 matches eval num_action_chunks=8 (aligned TTT update cadence)
-#   - window_mode=full_episode with max_anchors=256 (2048 frames) + boundary-balanced fallback
-#   - terminal padding enabled with mask mode so observations up to L-1 are trained
-#   - FastWeightTTT uses FP32 pre-norm, compact RoPE positions (33 vs 57), and clean_write_probability=0.2
+# Aligned with the verified RoboTTT Sequence32/H16 recipe:
+#   - action_clip_outliers=false preserves base_motion and rotation targets (state stays clipped)
+#   - window_mode=sequence_windows: globally shuffled 32-anchor complete windows (stride=16, H=16)
+#   - tbptt_segment_length=4 with batch_sequence_forward=true and compiled FP32 inner scan
+#   - standard GR00T bidirectional DiT self-attention (memory_write_action_horizon=16, no pre-norm, full 57-slot RoPE stride)
 defaults:
   - hybrid_engines/fsdp@actor.fsdp_config
   - _self_
@@ -22,15 +22,15 @@ cluster:
 runner:
   task_type: sft
   max_epochs: -1
-  max_steps: 3000
+  max_steps: 20000
   resume_dir: null
   val_check_interval: -1
-  save_interval: 250
+  save_interval: 2000
   save_steps: null
   logger:
-    log_path: /mnt/public/guozhen/test_robottt/runs/robocasa365_bowlandcup_robottt_sft_2node_bs32_causalw8
+    log_path: /mnt/public/guozhen/test_robottt/runs/robocasa365_bowlandcup_robottt_sft_seq32_noclip
     project_name: robottt
-    experiment_name: robocasa365_bowlandcup_robottt_sft_2node_bs32_causalw8
+    experiment_name: robocasa365_bowlandcup_robottt_sft_seq32_noclip
     logger_backends:
       - tensorboard
 
@@ -39,18 +39,17 @@ data:
   val_data_paths: null
   expected_episodes: 104
   video_backend: torchcodec
-  num_workers: 4
-  prefetch_factor: 2
+  num_workers: 2
+  prefetch_factor: 1
   override_pretraining_statistics: true
   robottt:
-    window_mode: full_episode
+    window_mode: sequence_windows
+    action_clip_outliers: false
     action_horizon: 16
-    stride: 8
-    max_anchors: 200
-    terminal_action_pad_mode: mask
-    consistent_sequence_augmentation: true
-    loss_normalization: per_anchor
-    length_bucketed: true
+    stride: 16
+    max_anchors: 32
+    consistent_sequence_augmentation: false
+    loss_normalization: per_sequence
 
 actor:
   group_name: ActorGroup
@@ -59,6 +58,7 @@ actor:
   global_batch_size: 32
   eval_batch_size: 1
   seed: 42
+  deterministic_training: true
   model:
     model_type: gr00t_n1d7
     model_path: /mnt/public/chenzm/robottt/h800_sft/assets/GR00T-N1.7-3B
@@ -71,21 +71,22 @@ actor:
 
     action_dim: 12
     valid_action_dim: 12
-    num_action_chunks: 8
+    num_action_chunks: 16
     denoising_steps: 4
     embodiment_tag: new_embodiment
     obs_converter_type: robocasa365
 
-    tbptt_segment_length: 8
+    tbptt_segment_length: 4
+    batch_sequence_forward: true
     skip_trailing_empty_segments: true
     gradient_checkpointing: false
-    fsdp_wrap_dit_blocks: false
-    tf32_matmul_precision: high
+    fsdp_wrap_dit_blocks: true
+    tf32_matmul_precision: highest
     training_memory_source: supervised_noisy
-    clean_write_probability: 0.2
+    clean_write_probability: 0.0
     padding_aware_ttt: true
     memory_action_horizon: 16
-    memory_write_action_horizon: 8
+    memory_write_action_horizon: 16
     mask_padded_action_dims: true
     ttt_memory_mode: carry
 
@@ -112,11 +113,11 @@ actor:
         rope_theta: 10000.0
         position_mode: flattened
         compile_inner: true
-        use_pre_norm: true
-        compact_active_positions: true
+        use_pre_norm: false
+        compact_active_positions: false
         fast_weight_decay: 0.0
   optim:
-    lr: 3.0e-05
+    lr: 5.0e-05
     adam_beta1: 0.9
     adam_beta2: 0.95
     adam_eps: 1.0e-08
@@ -124,19 +125,19 @@ actor:
     clip_grad: 1.0
     lr_scheduler: ref_warmup_cosine
     lr_warmup_steps: 100
-    total_training_steps: 3000
-    min_lr: 7.5e-06
-    min_lr_rate: 0.25
+    total_training_steps: 20000
+    min_lr: 1.0e-05
+    min_lr_rate: 0.2
     num_cycles: 0.5
   fsdp_config:
     strategy: fsdp
     use_orig_params: true
-    sharding_strategy: hybrid_shard_zero2
+    sharding_strategy: shard_grad_op
     gradient_checkpointing: false
-    reshard_after_forward: false
+    reshard_after_forward: true
     enable_gradient_accumulation: true
     forward_prefetch: false
-    backward_prefetch: pre
+    backward_prefetch: null
     limit_all_gathers: true
     mixed_precision:
       param_dtype: bf16

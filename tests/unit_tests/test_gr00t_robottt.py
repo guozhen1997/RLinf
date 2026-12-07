@@ -14,8 +14,11 @@
 """Unit tests for the refactored RoboTTT sampling, TTT core, and GR00T integration."""
 
 import ast
+import json
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -404,6 +407,384 @@ class TestRoboTTTModules(unittest.TestCase):
         self.assertEqual(actions.shape, (2, 8, 12))
         self.assertTrue(np.all(actions[0, :, 6] == -1.0))
         self.assertTrue(np.all(actions[1, :, 6] == 1.0))
+
+    def test_cast_model_preserving_ttt_fp32_keeps_ttt_and_buffers_fp32(self):
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt import (
+            FastWeightTTT,
+            TTTConfig,
+        )
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt_dit import (
+            cast_model_preserving_ttt_fp32,
+        )
+
+        class DummyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = torch.nn.Linear(16, 16)
+                self.register_buffer("inv_freq", torch.linspace(0.1, 1.0, 8))
+                self.ttt = FastWeightTTT(
+                    TTTConfig(
+                        hidden_size=16,
+                        num_heads=2,
+                        mlp_ratio=2,
+                        tokens_per_anchor=6,
+                    )
+                )
+
+        model = DummyModel()
+        cast_model_preserving_ttt_fp32(model, torch.bfloat16)
+        self.assertEqual(model.proj.weight.dtype, torch.bfloat16)
+        self.assertEqual(model.proj.bias.dtype, torch.bfloat16)
+        self.assertEqual(model.inv_freq.dtype, torch.float32)
+        self.assertTrue(
+            all(p.dtype == torch.float32 for p in model.ttt.parameters())
+        )
+
+    def test_batch_sequence_forward_matches_per_anchor_forward_and_gradients(self):
+        from gr00t.model.modules.dit import AlternateVLDiT
+        from transformers.feature_extraction_utils import BatchFeature
+
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt import (
+            FastWeightTTT,
+            TTTConfig,
+        )
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt_dit import (
+            TTTDiT,
+            TTTTransformerBlock,
+            ttt_sequence_forward,
+        )
+
+        b, t = 2, 4
+        horizon, action_dim, width, registers = 8, 6, 32, 2
+        cfg = TTTConfig(
+            hidden_size=width,
+            num_heads=4,
+            mlp_ratio=2,
+            tokens_per_anchor=registers + 1 + horizon,
+            use_pre_norm=False,
+            compact_active_positions=False,
+            compile_inner=False,
+        )
+
+        class DummyActionHead(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.action_horizon = horizon
+                self.action_dim = action_dim
+                self.num_timestep_buckets = 100
+                self.state_dropout_prob = 0.0
+                self.config = SimpleNamespace(
+                    state_history_length=1, add_pos_embed=False
+                )
+                self._ttt_register_count = registers
+                self._mask_padded_action_dims = False
+                self._valid_action_dim = action_dim
+                self.ttt_registers = torch.nn.Parameter(
+                    torch.randn(1, registers, width) * 0.02
+                )
+                self.state_proj = torch.nn.Linear(4, width)
+                self.action_in = torch.nn.Linear(action_dim, width)
+                self.action_out = torch.nn.Linear(width, action_dim)
+                dit = AlternateVLDiT(
+                    num_attention_heads=4,
+                    attention_head_dim=8,
+                    output_dim=width,
+                    num_layers=2,
+                    dropout=0.0,
+                    cross_attention_dim=width,
+                    norm_type="ada_norm",
+                    interleave_self_attention=True,
+                    attend_text_every_n_blocks=1,
+                )
+                dit.__class__ = TTTDiT
+                dit._ttt_enabled = True
+                for block in dit.transformer_blocks:
+                    block.__class__ = TTTTransformerBlock
+                    block.ttt = FastWeightTTT(cfg)
+                self.model = dit
+
+            def set_frozen_modules_to_eval_mode(self):
+                return None
+
+            def process_backbone_output(self, backbone_output):
+                return backbone_output
+
+            def state_encoder(self, state, embodiment_id):
+                return self.state_proj(state)
+
+            def action_encoder(self, actions, buckets, embodiment_id):
+                return self.action_in(actions)
+
+            def action_decoder(self, hidden, embodiment_id):
+                return self.action_out(hidden)
+
+            def sample_time(self, batch_size, device, dtype):
+                return torch.full((batch_size,), 0.35, device=device, dtype=dtype)
+
+        class DummyModel(torch.nn.Module):
+            def __init__(self, batch_forward: bool):
+                super().__init__()
+                self.action_head = DummyActionHead()
+                self._ttt_installed = True
+                self._ttt_enabled = True
+                self._backbone_frozen = False
+                self._training_memory_source = "supervised_noisy"
+                self._clean_write_probability = 0.0
+                self._padding_aware_ttt = True
+                self._memory_action_horizon = 4
+                self._memory_write_action_horizon = 4
+                self._batch_sequence_forward = batch_forward
+
+            def prepare_input(self, data):
+                return data["backbone_inputs"], data["action_inputs"]
+
+            def backbone(self, backbone_inputs):
+                return backbone_inputs
+
+        torch.manual_seed(123)
+        ref_model = DummyModel(batch_forward=False)
+        batched_model = DummyModel(batch_forward=True)
+        batched_model.load_state_dict(ref_model.state_dict())
+
+        action_mask = torch.zeros(b * t, horizon, action_dim)
+        action_mask[:, :4, :4] = 1.0
+        data = {
+            "backbone_inputs": {
+                "backbone_features": torch.randn(b * t, 6, width),
+                "image_mask": torch.tensor(
+                    [[True, True, True, False, False, False]] * (b * t)
+                ),
+                "backbone_attention_mask": torch.ones(b * t, 6, dtype=torch.bool),
+            },
+            "action_inputs": BatchFeature(
+                {
+                    "state": torch.randn(b * t, 1, 4),
+                    "action": torch.randn(b * t, horizon, action_dim),
+                    "action_mask": action_mask,
+                    "embodiment_id": torch.zeros(b * t, dtype=torch.long),
+                }
+            ),
+            "anchor_valid": torch.tensor(
+                [[True, True, True, False], [True, True, True, True]]
+            ),
+            "supervision": torch.tensor(
+                [[True, True, True, False], [True, True, True, True]]
+            ),
+            "denominator": torch.tensor([3.0, 4.0]),
+        }
+
+        torch.manual_seed(999)
+        ref_out = ttt_sequence_forward(ref_model, data, memory=None)
+        ref_out["loss"].backward()
+
+        torch.manual_seed(999)
+        batched_out = ttt_sequence_forward(batched_model, data, memory=None)
+        batched_out["loss"].backward()
+
+        self.assertAlmostEqual(
+            float(ref_out["loss"]), float(batched_out["loss"]), places=5
+        )
+        self.assertAlmostEqual(
+            float(ref_out["ttt_update_rms"]),
+            float(batched_out["ttt_update_rms"]),
+            places=5,
+        )
+        self.assertTrue(
+            torch.equal(ref_out["memory"].position, batched_out["memory"].position)
+        )
+        for ref_layer, batched_layer in zip(
+            ref_out["memory"].layers, batched_out["memory"].layers, strict=True
+        ):
+            for ref_t, batched_t in zip(ref_layer, batched_layer, strict=True):
+                self.assertTrue(
+                    torch.allclose(ref_t, batched_t, atol=1e-5, rtol=1e-5)
+                )
+        for (name, ref_p), (_, batched_p) in zip(
+            ref_model.named_parameters(), batched_model.named_parameters(), strict=True
+        ):
+            self.assertIsNotNone(ref_p.grad, f"Missing ref grad for {name}")
+            self.assertIsNotNone(batched_p.grad, f"Missing batched grad for {name}")
+            self.assertTrue(
+                torch.allclose(ref_p.grad, batched_p.grad, atol=1e-4, rtol=1e-4),
+                f"Gradient mismatch for {name}: max_diff={(ref_p.grad - batched_p.grad).abs().max()}",
+            )
+
+    def test_window_index_sampler_and_action_supervision(self):
+        from rlinf.data.datasets.gr00t.sequence import (
+            WindowIndex,
+            WindowSampler,
+            validate_action_supervision,
+        )
+
+        lengths = [600, 520, 700]
+        span = (32 - 1) * 16 + 16  # 512
+        index = WindowIndex(lengths, span)
+        self.assertEqual(len(index), sum(n - span + 1 for n in lengths))
+        self.assertEqual(index.locate(0), (0, 0))
+        self.assertEqual(index.locate(600 - span), (0, 600 - span))
+        self.assertEqual(index.locate(600 - span + 1), (1, 0))
+        with self.assertRaises(ValueError):
+            WindowIndex([500, 600], span)
+
+        # Rank sharding covers every window in epoch 0 with zero duplicates.
+        size, world_size = 17, 4
+        samplers = [WindowSampler(size, seed=42, rank=r, world_size=world_size) for r in range(world_size)]
+        iters = [iter(s) for s in samplers]
+        epoch0 = []
+        for _ in range(5):
+            for it in iters:
+                ep, flat = next(it)
+                if ep == 0:
+                    epoch0.append(flat)
+        self.assertEqual(sorted(epoch0), list(range(size)))
+
+        # Exact state_dict / load_state_dict resume.
+        s_a = WindowSampler(size, seed=7, rank=1, world_size=4)
+        it_a = iter(s_a)
+        _ = [next(it_a) for _ in range(6)]
+        saved = it_a.state_dict()
+        expected_next = [next(it_a) for _ in range(5)]
+
+        s_b = WindowSampler(size, seed=7, rank=1, world_size=4)
+        it_b = iter(s_b)
+        it_b.load_state_dict(saved)
+        self.assertEqual([next(it_b) for _ in range(5)], expected_next)
+
+        # validate_action_supervision checks exact horizon prefix.
+        good_mask = torch.zeros(40, 132)
+        good_mask[:16, :12] = 1
+        validate_action_supervision(
+            {"action": torch.zeros(40, 132), "action_mask": good_mask}, 16
+        )
+        bad_tail = good_mask.clone()
+        bad_tail[16, 0] = 1
+        with self.assertRaises(ValueError):
+            validate_action_supervision(
+                {"action": torch.zeros(40, 132), "action_mask": bad_tail}, 16
+            )
+
+    def test_action_clipping_processor_and_policy_roundtrip(self):
+        from gr00t.data.embodiment_tags import EmbodimentTag
+        from gr00t.data.state_action.state_action_processor import StateActionProcessor
+        from gr00t.data.types import ModalityConfig
+
+        from rlinf.data.datasets.gr00t.action_processing import (
+            ACTION_CLIP_KEY,
+            ActionClippingProcessor,
+            apply_action_clipping_policy,
+            read_action_clipping_policy,
+            save_action_clipping_policy,
+        )
+
+        modality_configs = {
+            "new_embodiment": {
+                "state": ModalityConfig(delta_indices=[0], modality_keys=["s"]),
+                "action": ModalityConfig(delta_indices=[0, 1], modality_keys=["a"]),
+            }
+        }
+        stats = {
+            "new_embodiment": {
+                "state": {
+                    "s": {
+                        "mean": [0.0],
+                        "std": [1.0],
+                        "min": [-2.0],
+                        "max": [2.0],
+                        "q01": [-1.0],
+                        "q99": [1.0],
+                    }
+                },
+                "action": {
+                    "a": {
+                        "mean": [0.0],
+                        "std": [1.0],
+                        "min": [-2.0],
+                        "max": [2.0],
+                        "q01": [-1.0],
+                        "q99": [1.0],
+                    }
+                },
+            }
+        }
+        base = StateActionProcessor(
+            modality_configs=modality_configs,
+            statistics=stats,
+            clip_outliers=True,
+            use_percentiles=True,
+        )
+        wrapper = SimpleNamespace(state_action_processor=base)
+        apply_action_clipping_policy(wrapper, action_clip_outliers=False)
+        proc = wrapper.state_action_processor
+        self.assertIsInstance(proc, ActionClippingProcessor)
+        self.assertTrue(proc.clip_outliers)
+        self.assertFalse(proc.action_clip_outliers)
+
+        # State still clips to [-1, 1], whereas action preserves outlier values (e.g. 2.5).
+        out_state = proc.apply_state(
+            {"s": np.array([[2.5]], dtype=np.float32)},
+            EmbodimentTag.NEW_EMBODIMENT.value,
+        )
+        self.assertAlmostEqual(float(out_state["s"][0, 0]), 1.0, places=5)
+
+        raw_action = {"a": np.array([[2.5], [-2.5]], dtype=np.float32)}
+        norm_action = proc.apply_action(raw_action, EmbodimentTag.NEW_EMBODIMENT.value)
+        self.assertAlmostEqual(float(norm_action["a"][0, 0]), 2.5, places=5)
+        self.assertAlmostEqual(float(norm_action["a"][1, 0]), -2.5, places=5)
+        unnorm = proc.unapply_action(norm_action, EmbodimentTag.NEW_EMBODIMENT.value)
+        self.assertAlmostEqual(float(unnorm["a"][0, 0]), 2.5, places=5)
+        self.assertAlmostEqual(float(unnorm["a"][1, 0]), -2.5, places=5)
+
+        # Persist top-level action_clip_outliers in processor_config.json without polluting processor_kwargs.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "processor_config.json"
+            cfg_path.write_text(json.dumps({"processor_kwargs": {"clip_outliers": True}}))
+            save_action_clipping_policy(tmp, wrapper)
+            self.assertIs(read_action_clipping_policy(tmp), False)
+            saved = json.loads(cfg_path.read_text())
+            self.assertIs(saved[ACTION_CLIP_KEY], False)
+            self.assertNotIn(ACTION_CLIP_KEY, saved["processor_kwargs"])
+
+    def test_robottt_configs_align_with_noclip_sequence_windows(self):
+        from omegaconf import OmegaConf
+
+        repo_root = Path(__file__).resolve().parents[2]
+        sft_cfg = OmegaConf.load(
+            repo_root / "examples/sft/config/robocasa365_bowlandcup_robottt_sft.yaml"
+        )
+        eval_cfg = OmegaConf.load(
+            repo_root / "evaluations/robocasa365/robocasa365_bowlandcup_robottt_eval.yaml"
+        )
+
+        self.assertEqual(sft_cfg.data.robottt.window_mode, "sequence_windows")
+        self.assertIs(sft_cfg.data.robottt.action_clip_outliers, False)
+        self.assertEqual(sft_cfg.data.robottt.stride, 16)
+        self.assertEqual(sft_cfg.data.robottt.max_anchors, 32)
+        self.assertEqual(sft_cfg.data.robottt.action_horizon, 16)
+        self.assertIs(sft_cfg.data.robottt.consistent_sequence_augmentation, False)
+        self.assertEqual(sft_cfg.data.robottt.loss_normalization, "per_sequence")
+        self.assertIs(sft_cfg.actor.deterministic_training, True)
+        self.assertEqual(sft_cfg.actor.model.tbptt_segment_length, 4)
+        self.assertIs(sft_cfg.actor.model.batch_sequence_forward, True)
+        self.assertEqual(sft_cfg.actor.model.tf32_matmul_precision, "highest")
+        self.assertEqual(sft_cfg.actor.model.num_action_chunks, 16)
+        self.assertEqual(sft_cfg.actor.model.memory_action_horizon, 16)
+        self.assertEqual(sft_cfg.actor.model.memory_write_action_horizon, 16)
+        self.assertEqual(sft_cfg.actor.model.clean_write_probability, 0.0)
+        self.assertIs(sft_cfg.actor.model.rl_head_config.ttt.use_pre_norm, False)
+        self.assertIs(
+            sft_cfg.actor.model.rl_head_config.ttt.compact_active_positions, False
+        )
+        self.assertEqual(sft_cfg.runner.max_steps, 20000)
+        self.assertEqual(sft_cfg.actor.optim.lr, 5.0e-05)
+
+        self.assertEqual(eval_cfg.rollout.model.num_action_chunks, 16)
+        self.assertEqual(eval_cfg.rollout.model.memory_action_horizon, 16)
+        self.assertEqual(eval_cfg.rollout.model.memory_write_action_horizon, 16)
+        self.assertEqual(eval_cfg.rollout.model.clean_write_probability, 0.0)
+        self.assertIs(eval_cfg.rollout.model.rl_head_config.ttt.use_pre_norm, False)
+        self.assertIs(
+            eval_cfg.rollout.model.rl_head_config.ttt.compact_active_positions, False
+        )
 
 
 if __name__ == "__main__":

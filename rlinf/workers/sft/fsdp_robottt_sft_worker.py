@@ -13,6 +13,8 @@
 # limitations under the License.
 """FSDP TBPTT sequence SFT worker for RoboTTT (PR #1861 checkpoint compatible)."""
 
+import os
+
 import numpy as np
 import torch
 
@@ -27,6 +29,23 @@ from rlinf.utils.utils import clear_memory
 from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
 
 VALID_LOSS_NORMALIZATIONS = {"per_anchor", "per_sequence"}
+
+
+def configure_sequence_determinism(enabled: bool) -> None:
+    """Fix CUDA and compiler algorithm selection before model initialization."""
+    if type(enabled) is not bool:
+        raise TypeError("deterministic_training must be a boolean")
+    if not enabled:
+        return
+    workspace = os.environ.get("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    if workspace not in {":4096:8", ":16:8"}:
+        raise ValueError(
+            "Deterministic training requires CUBLAS_WORKSPACE_CONFIG=:4096:8 or :16:8"
+        )
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = workspace
+    os.environ["FLASH_ATTENTION_DETERMINISTIC"] = "1"
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cudnn.benchmark = False
 
 
 def sequence_policy_seeds(
@@ -88,6 +107,9 @@ class FSDPRoboTTTSftWorker(FSDPVlaSftWorker):
         )
 
     def init_worker(self):
+        configure_sequence_determinism(
+            bool(self.cfg.actor.get("deterministic_training", False))
+        )
         loss_norm = self.cfg.data.robottt.get("loss_normalization", "per_anchor")
         if loss_norm not in VALID_LOSS_NORMALIZATIONS:
             raise ValueError(
@@ -98,10 +120,32 @@ class FSDPRoboTTTSftWorker(FSDPVlaSftWorker):
         self._skip_trailing_empty_segments = bool(
             self.cfg.actor.model.get("skip_trailing_empty_segments", True)
         )
-        tf32_precision = self.cfg.actor.model.get("tf32_matmul_precision", "high")
+        tf32_precision = self.cfg.actor.model.get("tf32_matmul_precision", "highest")
         if tf32_precision:
             torch.set_float32_matmul_precision(str(tf32_precision))
         super().init_worker()
+
+    def optimizer_step(self) -> tuple[float, list[float]]:
+        """Fail fast on non-finite gradients instead of skipping step while advancing LR."""
+        self.grad_scaler.unscale_(self.optimizer)
+        grad_norm = self._strategy.clip_grad_norm_(model=self.model)
+        finite = torch.isfinite(
+            torch.as_tensor(grad_norm, device=self.device, dtype=torch.float32)
+        ).to(torch.int32)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN)
+        if not bool(finite.item()):
+            self.optimizer.zero_grad(set_to_none=True)
+            raise FloatingPointError(
+                f"Non-finite gradient norm ({grad_norm}); optimizer not stepped"
+            )
+        self.optimizer_steps += 1
+        self.grad_scaler.step(optimizer=self.optimizer)
+        if self.ema is not None:
+            self.ema.update(self.model)
+        self.grad_scaler.update()
+        lr_list = [group["lr"] for group in self.optimizer.param_groups]
+        return grad_norm, lr_list
 
     def _prepare_batch_denominator(self, batch: dict) -> dict:
         if self._loss_normalization != "per_anchor":

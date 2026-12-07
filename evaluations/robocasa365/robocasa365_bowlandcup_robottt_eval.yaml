@@ -80,13 +80,13 @@ rollout:
     obs_converter_type: robocasa365
     action_dim: 12
     valid_action_dim: 12
-    num_action_chunks: 8
+    num_action_chunks: 16
     denoising_steps: 4
     training_memory_source: supervised_noisy
-    clean_write_probability: 0.2
+    clean_write_probability: 0.0
     padding_aware_ttt: true
     memory_action_horizon: 16
-    memory_write_action_horizon: 8
+    memory_write_action_horizon: 16
     mask_padded_action_dims: true
     ttt_memory_mode: carry
     rl_head_config:
@@ -105,6 +105,6 @@ rollout:
         rope_theta: 10000.0
         position_mode: flattened
         compile_inner: false
-        use_pre_norm: true
-        compact_active_positions: true
+        use_pre_norm: false
+        compact_active_positions: false
         fast_weight_decay: 0.0

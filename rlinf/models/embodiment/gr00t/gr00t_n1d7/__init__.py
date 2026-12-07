@@ -162,6 +162,9 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
                 raise ValueError(
                     "GR00T SFT/RoboTTT requires rl_head_config.add_value_head=False"
                 )
+            if torch_dtype == torch.float32:
+                config.load_bf16 = False
+                config.backbone_trainable_params_fp32 = True
             sft_cfg = cfg.get("sft")
             if sft_cfg is not None:
                 for name in (
@@ -180,6 +183,11 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
 
         backbone_model_path = OmegaConf.select(cfg, "backbone_model_path", default=None)
         use_ttt = _wants_ttt(cfg)
+        if sft_checkpoint is not None and use_ttt:
+            # Construct FP32 buffers/weights before loading full_weights.pt;
+            # cast_model_preserving_ttt_fp32 then casts non-TTT params only.
+            config.load_bf16 = False
+            config.backbone_trainable_params_fp32 = True
 
         if sft_checkpoint is not None:
             checkpoint_dir, full_weights_path = sft_checkpoint

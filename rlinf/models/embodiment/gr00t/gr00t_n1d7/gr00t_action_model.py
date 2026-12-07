@@ -935,7 +935,8 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
     ) -> tuple[Gr00tN1d7Processor, Any]:
         """Load the official GR00T N1.7 processor from a local directory."""
         with open(processor_dir / "processor_config.json", "r") as f:
-            processor_cfg = json.load(f)["processor_kwargs"]
+            processor_file = json.load(f)
+        processor_cfg = processor_file["processor_kwargs"]
         with open(processor_dir / "statistics.json", "r") as f:
             processor_cfg["statistics"] = json.load(f)
         with open(processor_dir / "embodiment_id.json", "r") as f:
@@ -943,11 +944,19 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         if backbone_model_path is not None:
             processor_cfg.setdefault("transformers_loading_kwargs", {})
             processor_cfg["transformers_loading_kwargs"]["local_files_only"] = True
+        from rlinf.data.datasets.gr00t.action_processing import (
+            ACTION_CLIP_KEY,
+            apply_action_clipping_policy,
+        )
         from rlinf.models.embodiment.gr00t.gr00t_n1d7.device_transform import (
             BatchedQwenVLProcessor,
         )
 
         modality_transform = BatchedQwenVLProcessor(**processor_cfg)
+        if ACTION_CLIP_KEY in processor_file:
+            apply_action_clipping_policy(
+                modality_transform, processor_file[ACTION_CLIP_KEY]
+            )
         modality_config = getattr(modality_transform, "modality_configs", None)
         return modality_transform, modality_config
 

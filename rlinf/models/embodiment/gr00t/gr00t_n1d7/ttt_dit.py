@@ -265,6 +265,7 @@ def _install_ttt(model, cfg) -> None:
     model._padding_aware_ttt = padding_aware
     model._memory_action_horizon = horizon
     model._memory_write_action_horizon = write_horizon
+    model._batch_sequence_forward = bool(config.get("batch_sequence_forward", False))
     width = dit.inner_dim
     if enabled:
         options.setdefault("hidden_size", width)
@@ -300,22 +301,26 @@ def _install_ttt(model, cfg) -> None:
 
 
 def cast_model_preserving_ttt_fp32(model: nn.Module, dtype: torch.dtype) -> None:
-    """Cast base tensors without rounding FP32 FastWeightTTT weights.
+    """Cast non-TTT parameters to ``dtype`` while keeping TTT weights and buffers FP32.
 
     Args:
         model: Model before optimizer or distributed wrapping.
-        dtype: Compute dtype for floating tensors outside FastWeightTTT.
+        dtype: Compute dtype for floating parameters outside FastWeightTTT.
     """
-    if isinstance(model, FastWeightTTT):
-        model.float()
-        return
-    for child in model.children():
-        cast_model_preserving_ttt_fp32(child, dtype)
-    # Non-recursive conversion leaves already handled TTT subtrees untouched.
-    model._apply(
-        lambda tensor: tensor.to(dtype) if tensor.is_floating_point() else tensor,
-        recurse=False,
-    )
+    fast_parameters = {
+        id(parameter)
+        for module in model.modules()
+        if isinstance(module, FastWeightTTT)
+        for parameter in module.parameters()
+    }
+    for parameter in model.parameters():
+        if id(parameter) in fast_parameters:
+            if parameter.dtype != torch.float32:
+                raise TypeError(
+                    "FastWeightTTT initial weights must stay FP32 before precision setup"
+                )
+        elif parameter.is_floating_point():
+            parameter.data = parameter.data.to(dtype)
 
 
 def sequence_loss(
@@ -690,6 +695,54 @@ def ttt_sequence_forward(model, data: dict, memory: TTTMemory | None = None) -> 
         return value.reshape(b, t, *value.shape[1:])[:, index]
 
     reset = data.get("reset_mask")
+    if (
+        memory_source == "supervised_noisy"
+        and clean_write_prob == 0.0
+        and getattr(model, "_batch_sequence_forward", False)
+    ):
+        # TTT scans time within each layer; spatial DiT ops use the full B*T batch.
+        with phase("supervised_forward"):
+            predictions, candidate, update = _velocity(
+                head,
+                trajectory,
+                buckets,
+                action_inputs.embodiment_id,
+                features,
+                state,
+                memory,
+                valid,
+                reset,
+                active_tokens=active_tokens,
+                write_tokens=write_tokens,
+            )
+        errors = (
+            F.mse_loss(predictions, target, reduction="none")
+            * action_inputs.action_mask
+        )
+        loss = sequence_loss(
+            errors,
+            action_inputs.action_mask,
+            valid,
+            data["supervision"],
+            data["denominator"],
+            validate=not validated_on_cpu,
+        )
+        memory_finite = _memory_is_finite(candidate)
+        if (
+            not validated_on_cpu
+            and memory_finite is not None
+            and not bool(memory_finite.item())
+        ):
+            raise FloatingPointError("Non-finite recurrent fast state")
+        result = {
+            "loss": loss,
+            "memory": candidate,
+            "ttt_update_rms": update,
+        }
+        if memory_finite is not None:
+            result["memory_finite"] = memory_finite
+        return result
+
     clean_schedule = [False] * t
     if memory_source == "supervised_noisy" and clean_write_prob > 0.0:
         # Stratified count keeps exact marginal probability clean_write_prob per

@@ -79,6 +79,7 @@ def load_gr00t_sft_processor(
     modality_configs: dict[str, Any],
     *,
     resume_dir: str | None = None,
+    action_clip_outliers: bool | None = None,
 ):
     """Load GR00T processor while keeping canonical model_name portable on save."""
     from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
@@ -87,11 +88,24 @@ def load_gr00t_sft_processor(
         redirect_qwen3_backbone_to_local,
     )
 
+    from .action_processing import (
+        apply_action_clipping_policy,
+        read_action_clipping_policy,
+    )
+
     processor_path = (
         str(Path(resume_dir) / "actor")
         if resume_dir
         else model_cfg.get("processor_path", model_cfg.model_path)
     )
+    saved_policy = read_action_clipping_policy(processor_path) if resume_dir else None
+    if resume_dir and action_clip_outliers is not None:
+        if saved_policy != action_clip_outliers:
+            raise ValueError(
+                f"action_clip_outliers ({action_clip_outliers}) conflicts with "
+                f"checkpoint policy ({saved_policy})"
+            )
+    resolved_policy = saved_policy if resume_dir else action_clip_outliers
     backbone_model_path = model_cfg.get("backbone_model_path", None)
     with redirect_qwen3_backbone_to_local(
         "nvidia/Cosmos-Reason2-2B", backbone_model_path
@@ -100,6 +114,7 @@ def load_gr00t_sft_processor(
             processor_path,
             modality_configs={tag_value: modality_configs},
         )
+    apply_action_clipping_policy(processor, resolved_policy)
     return processor
 
 
@@ -108,7 +123,10 @@ class Gr00tSftDataLoader(StatefulDataLoader):
 
     def save_sft_checkpoint_metadata(self, save_path: str) -> None:
         """Save the processor configured by the dataset mixture."""
+        from .action_processing import save_action_clipping_policy
+
         self.dataset.processor.save_pretrained(save_path)
+        save_action_clipping_policy(save_path, self.dataset.processor)
 
 
 def build_gr00t_sft_dataloader(
@@ -149,6 +167,7 @@ def build_gr00t_sft_dataloader(
         tag.value,
         modality_configs,
         resume_dir=resume_dir,
+        action_clip_outliers=data_cfg.get("action_clip_outliers"),
     )
     paths = [data_paths] if isinstance(data_paths, str) else list(data_paths)
     datasets = []
