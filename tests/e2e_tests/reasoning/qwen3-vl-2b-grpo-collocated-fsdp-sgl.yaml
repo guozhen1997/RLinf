@@ -25,7 +25,7 @@ runner:
   val_check_interval: 1
   save_interval: -1
 
-  seq_length: 2048
+  seq_length: 1536
 
   enable_dynamic_batch_size: True
   max_tokens_per_mbs: 2048
@@ -38,9 +38,9 @@ algorithm:
   importance_sampling_fix: True
   importance_sampling_clip: 2
 
-  group_size: 8
+  group_size: 2
 
-  n_minibatches: 4
+  n_minibatches: 2
   training_batch_size_per_gpu: 1
   rollout_batch_size_per_gpu: null
 
@@ -115,14 +115,14 @@ rollout:
   print_outputs: False
 
   max_running_requests: 64
-  cuda_graph_max_bs: 32
+  cuda_graph_max_bs: 16
 
 data:
   type: vlm
   dataset_name: base
   max_prompt_length: 1024
   filter_prompt_by_length: True
-  rollout_batch_size: 16
+  rollout_batch_size: 8
   val_rollout_batch_size: null
   num_workers: 2
   prompt_key: problem

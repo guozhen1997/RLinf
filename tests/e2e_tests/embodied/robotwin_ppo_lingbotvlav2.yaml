@@ -14,7 +14,7 @@ runner:
   max_epochs: 1
   max_steps: 1
   val_check_interval: -1
-  save_interval: 2
+  save_interval: -1
   logger:
     experiment_name: robotwin_vla2_ppo_smoke
 

@@ -22,7 +22,7 @@ runner:
     log_path: ./logs/robolab_openpi_eval
     project_name: rlinf
     experiment_name: robolab_openpi_eval
-    logger_backends: [tensorboard]
+    logger_backends: null
   max_epochs: 1
   max_steps: -1
   only_eval: true
@@ -37,9 +37,9 @@ env:
     rollout_epoch: 1
     total_num_envs: 2
     # Native task limit.
-    max_episode_steps: 300
+    max_episode_steps: 30
     # Cover max_episode_steps with complete 15-action chunks.
-    max_steps_per_rollout_epoch: 300
+    max_steps_per_rollout_epoch: 30
     auto_reset: false
     ignore_terminations: false
     is_eval: true
@@ -61,7 +61,7 @@ rollout:
     model_type: openpi
     action_dim: 8
     num_action_chunks: 15
-    num_steps: 10
+    num_steps: 2
     add_value_head: false
     openpi:
       task: eval
@@ -69,7 +69,7 @@ rollout:
       num_images_in_input: 2
       action_chunk: 15
       action_env_dim: 8
-      num_steps: 10
+      num_steps: 2
       model_action_dim: 32
       paligemma_variant: gemma_2b
       action_expert_variant: gemma_300m

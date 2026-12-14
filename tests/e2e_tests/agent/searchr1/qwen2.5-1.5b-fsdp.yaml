@@ -28,7 +28,7 @@ runner:
   val_check_interval: 1
   save_interval: -1
 
-  seq_length: 7096
+  seq_length: 2048
 
   enable_dynamic_batch_size: True
   max_tokens_per_mbs: 11008
@@ -39,7 +39,7 @@ runner:
 
 
 algorithm:
-  group_size: 4
+  group_size: 2
   n_minibatches: 2
   training_batch_size_per_gpu: 1 # micro batch size
   rollout_batch_size_per_gpu: null # If set to null, rollout_batch_size will be evenly divided across all inference instances. You can reduce this parameter if inference consumes too much GPU memory.
@@ -47,7 +47,7 @@ algorithm:
   # mbs to do log prob inference, can be set to
   # lower than rollout_batch_size_per_gpu to reduce
   # memory usage
-  logprob_forward_micro_batch_size: 16 # ${.rollout_batch_size_per_gpu}
+  logprob_forward_micro_batch_size: 2 # ${.rollout_batch_size_per_gpu}
 
   # val rollout mbs
   val_rollout_batch_size_per_gpu: 1 # ${.rollout_batch_size_per_gpu}
@@ -88,9 +88,9 @@ algorithm:
 
 data:
   type: math
-  max_prompt_length: 4096
+  max_prompt_length: 1024
   filter_prompt_by_length: True
-  rollout_batch_size: 32
+  rollout_batch_size: 8
   val_rollout_batch_size: null
   num_workers: 2
   prompt_key: prompt
@@ -152,7 +152,7 @@ rollout:
   tensor_parallel_size: 1
   pipeline_parallel_size: 1
   max_running_requests: 128     # the maximum number of running requests in rollout engine.
-  cuda_graph_max_bs: 32        # the maximum batch size for cuda graph. If the batch size is larger than this, cuda graph will not be used.
+  cuda_graph_max_bs: 16        # the maximum batch size for cuda graph. If the batch size is larger than this, cuda graph will not be used.
 
   validate_weight_first_sync: True # validate the weight norm between load model and first sync.
   validate_weight: False        # whether to send all weights at first for weight comparison.

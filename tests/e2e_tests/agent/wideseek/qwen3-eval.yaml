@@ -23,12 +23,12 @@ runner:
     logger_backends: null # tensorboard, wandb, swanlab
 
   max_epochs: 1
-  max_steps: -1
+  max_steps: 1
 
-  seq_length: 10000
+  seq_length: 3072
 
   enable_dynamic_batch_size: True
-  max_tokens_per_mbs: 10000
+  max_tokens_per_mbs: 4096
 
   resume_dir: null
   experiment_name: wideseek-qwen3-eval
@@ -64,10 +64,10 @@ algorithm:
 
 data:
   type: wideseek_r1
-  max_prompt_length: 4096
+  max_prompt_length: 2048
   filter_prompt_by_length: True
-  rollout_batch_size: 16 
-  val_rollout_batch_size: 16
+  rollout_batch_size: 4
+  val_rollout_batch_size: 4
   num_workers: 2
   prompt_key: question
   answer_key: answer
@@ -77,15 +77,15 @@ data:
   validation_shuffle: False
   seed: 1234
   val_data_paths: /workspace/dataset/wideseek_r1/test.jsonl
-  data_size: 16
+  data_size: 4
 
 
 agentloop:
   group_name: "AgentLoopGroup"
   toolcall_parser: "wideseek_r1-qwen"
-  max_planner_turns: 3
-  max_worker_turns: 3
-  max_sa_turns: 3
+  max_planner_turns: 2
+  max_worker_turns: 2
+  max_sa_turns: 2
   print_outputs: False # whether to print the outputs (token ids, texts, tool calls, etc.) of agent loop worker.
   max_workers_per_planner: 3
   max_toolcall_per_worker: 3

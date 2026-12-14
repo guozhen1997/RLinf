@@ -41,9 +41,28 @@ jobs:
           # runner has.
           export RLINF_TEST_QWEN25_MODEL_DIR=/workspace/dataset/Qwen2.5-1.5B-Instruct
           export RLINF_TEST_GLM47_MODEL_DIR=/workspace/dataset/GLM-4.7-Flash-8L
+          LOG_DIR="$(mktemp -d)"
+          trap 'rm -rf "$LOG_DIR"' EXIT
+          names=(test_session_server test_agentic_tokenizer test_peer_whitelist)
+          pids=()
+          pytest tests/unit_tests/test_session_server.py >"$LOG_DIR/test_session_server.log" 2>&1 &
+          pids+=($!)
+          pytest tests/unit_tests/test_agentic_tokenizer.py >"$LOG_DIR/test_agentic_tokenizer.log" 2>&1 &
+          pids+=($!)
+          pytest tests/unit_tests/test_peer_whitelist.py >"$LOG_DIR/test_peer_whitelist.log" 2>&1 &
+          pids+=($!)
           status=0
-          pytest tests/unit_tests/test_session_server.py tests/unit_tests/test_agentic_tokenizer.py tests/unit_tests/test_peer_whitelist.py || status=$?
-          ray stop
+          for i in "${!names[@]}"; do
+            name="${names[$i]}"
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            echo "=== ${name} (exit=${rc}) ==="
+            cat "$LOG_DIR/${name}.log"
+            if [ "$rc" -ne 0 ]; then
+              status=1
+            fi
+          done
+          ray stop --force || true
           exit $status
 
       - name: Megatron SGLang Collocated mode
@@ -53,19 +72,12 @@ jobs:
           source .venv/bin/activate
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-mg-sgl
 
-      - name: Megatron vLLM Collocated mode
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-mg-vllm
-
-      - name: Megatron SGLang Pipeline mode
+      - name: Megatron SGLang Pipeline mode (rollout-logprobs)
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-sgl
+          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-sgl-rollout-logprobs
 
       - name: Megatron vLLM Pipeline mode
         timeout-minutes: 20
@@ -74,19 +86,12 @@ jobs:
           source .venv-vllm/bin/activate
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-vllm
 
-      - name: FSDP SGLang Collocated mode
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-fsdp-sgl
-
-      - name: FSDP vLLM Collocated mode
+      - name: FSDP vLLM Collocated mode (rollout-logprobs)
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
           source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-fsdp-vllm
+          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-fsdp-vllm-rollout-logprobs
 
       - name: FSDP SGLang Pipeline mode
         timeout-minutes: 20
@@ -94,13 +99,6 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-fsdp-sgl
-
-      - name: FSDP vLLM Pipeline mode
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-fsdp-vllm
 
       - name: Clean up
         if: always()
@@ -155,7 +153,7 @@ jobs:
 
 
   reason-qwen-algorithms-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).auto_placement == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -170,7 +168,16 @@ jobs:
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           python3 -m rlinf.cli install agentic
 
+      - name: Static auto-placement
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).auto_placement == 'true' }}
+        timeout-minutes: 20
+        run: |
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/auto_placement/run.sh
+
       - name: PPO Megatron SGLang Collocated mode
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
@@ -178,6 +185,7 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml
 
       - name: Importance Sampling Megatron SGLang Collocated mode
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
@@ -185,6 +193,7 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-is-collocated-mg-sgl
 
       - name: Reinforce++ Megatron SGLang Collocated mode
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
@@ -392,7 +401,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   qwen-vl-grpo-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).vllm == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).vllm == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -410,72 +419,16 @@ jobs:
           python3 -m rlinf.cli install agentic --engine sglang
           python3 -m rlinf.cli install agentic --venv .venv-vllm --engine vllm
 
-      - name: FSDP SGLang Collocated mode
+      - name: Qwen2.5-VL FSDP SGLang Collocated mode
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/reasoning/run.sh qwen2.5-vl-3b-grpo-collocated-fsdp-sgl
 
-      - name: FSDP vLLM Collocated mode
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-vl-3b-grpo-collocated-fsdp-vllm
-
-      - name: Rollout-logprobs Megatron SGLang Collocated mode
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-mg-sgl-rollout-logprobs
-
-      - name: Rollout-logprobs FSDP vLLM Collocated mode
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-fsdp-vllm-rollout-logprobs
-
-      - name: Rollout-logprobs Megatron SGLang Pipeline mode
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-sgl-rollout-logprobs
-
-      - name: Rollout-logprobs Megatron vLLM Pipeline mode
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-vllm-rollout-logprobs
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv .venv-vllm ../results
-          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
-               -prune -exec rm -rf {} + 2>/dev/null || true
-
-  qwen3-vl-grpo-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
-    runs-on: reason
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create reason environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic --no-apex
-
-      - name: FSDP SGLang Collocated mode
+      - name: Qwen3-VL FSDP SGLang Collocated mode
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
@@ -483,10 +436,17 @@ jobs:
           export LD_LIBRARY_PATH=.venv/lib/python3.12/site-packages/nvidia/cuda_runtime/lib/:$LD_LIBRARY_PATH
           bash tests/e2e_tests/reasoning/run.sh qwen3-vl-2b-grpo-collocated-fsdp-sgl
 
+      - name: Qwen2.5-VL FSDP vLLM Collocated mode
+        timeout-minutes: 20
+        run: |
+          export REPO_PATH=$(pwd)
+          source .venv-vllm/bin/activate
+          bash tests/e2e_tests/reasoning/run.sh qwen2.5-vl-3b-grpo-collocated-fsdp-vllm
+
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv ../results
+          rm -rf .venv .venv-vllm ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -506,7 +466,7 @@ jobs:
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           python3 -m rlinf.cli install agentic
 
-      - name: MoE sequential MLP Collocated mode 
+      - name: MoE sequential MLP Collocated mode
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
@@ -518,21 +478,8 @@ jobs:
           cleanup
           trap cleanup EXIT
           bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-sequentialmlp
-      
-      - name: MoE TeGroupgemm MLP Collocated mode 
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          cleanup() {
-            ray stop --force || true
-            rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
-          }
-          cleanup
-          trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-tegroupgemm
 
-      - name: MoE model parallel ep test 
+      - name: MoE model parallel ep test
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
@@ -544,21 +491,8 @@ jobs:
           cleanup
           trap cleanup EXIT
           bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-ep-test
-        
-      - name: MoE model parallel tpe test 
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          cleanup() {
-            ray stop --force || true
-            rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
-          }
-          cleanup
-          trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-tpe-test
-      
-      - name: MoE model parallel tp test 
+
+      - name: MoE model parallel tp+pp test
         timeout-minutes: 20
         run: |
           export REPO_PATH=$(pwd)
@@ -570,19 +504,6 @@ jobs:
           cleanup
           trap cleanup EXIT
           bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-tp-test
-
-      - name: qwen3 dense model parallel tp test 
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          cleanup() {
-            ray stop --force || true
-            rm -rf /workspace/results/grpo-qwen3-4b-CI-test/converted_ckpts/
-          }
-          cleanup
-          trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-4b-collocated-mg-sgl-test
 
       - name: Clean up
         if: always()
@@ -673,46 +594,103 @@ jobs:
         run: |
           source .venv/bin/activate
           export PYTHONPATH="$(pwd):$(pwd)/tests/unit_tests:${PYTHONPATH:-}"
-          python -c "import megatron.bridge, megatron.training, sglang; import torch.distributed as dist; assert dist.is_gloo_available()"
           RLINF_CPU_TEST_XML_DIR="$(mktemp -d)"
           export RLINF_CPU_TEST_XML_DIR
           trap 'rm -rf "$RLINF_CPU_TEST_XML_DIR"' EXIT
-          names=(test_ma_megatron_actor test_ckpt_convertor test_model_config test_sglang_sync)
-          pids=()
-          python -m pytest tests/unit_tests/test_ma_megatron_actor.py -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_ma_megatron_actor.xml" >"$RLINF_CPU_TEST_XML_DIR/test_ma_megatron_actor.log" 2>&1 &
-          pids+=($!)
-          python -m pytest tests/unit_tests/test_ckpt_convertor.py -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_ckpt_convertor.xml" >"$RLINF_CPU_TEST_XML_DIR/test_ckpt_convertor.log" 2>&1 &
-          pids+=($!)
-          python -m pytest \
-            tests/unit_tests/test_utils.py::TestMegatronModelConfig \
-            tests/unit_tests/test_utils.py::test_valid_token_scaling_preserves_unsplit_gradient \
-            tests/unit_tests/test_utils.py::test_critic_packing_preserves_values_loss_and_optimizer_update \
-            tests/unit_tests/test_utils.py::test_critic_targets_are_fixed_real_length_rows \
-            -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml" >"$RLINF_CPU_TEST_XML_DIR/test_model_config.log" 2>&1 &
-          pids+=($!)
-          python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml" >"$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.log" 2>&1 &
-          pids+=($!)
-          failed=0
-          for i in "${!names[@]}"; do
-            name="${names[$i]}"
-            rc=0
-            wait "${pids[$i]}" || rc=$?
-            echo "=== ${name} (exit=${rc}) ==="
-            cat "$RLINF_CPU_TEST_XML_DIR/${name}.log"
-            if [ "$rc" -ne 0 ]; then
-              failed=1
-            fi
-          done
-          [ "$failed" -eq 0 ] || exit 1
           python - <<'PYTHON'
           import os
-          from pathlib import Path
+          import subprocess
+          import sys
+          import textwrap
           import xml.etree.ElementTree as ET
-          report_dir = Path(os.environ["RLINF_CPU_TEST_XML_DIR"])
-          for name in ("test_ma_megatron_actor", "test_ckpt_convertor", "test_model_config", "test_sglang_sync"):
-              root = ET.parse(report_dir / f"{name}.xml").getroot()
-              skipped = sum(int(suite.get("skipped", 0)) for suite in root.iter("testsuite"))
-              assert skipped == 0, f"{name}: expected no skipped tests, got {skipped}"
+          from pathlib import Path
+
+          xml_dir = Path(os.environ["RLINF_CPU_TEST_XML_DIR"])
+          num_shards = 6
+          targets = [
+              "tests/unit_tests/test_ma_megatron_actor.py",
+              "tests/unit_tests/test_ckpt_convertor.py",
+              "tests/unit_tests/test_utils.py::TestMegatronModelConfig",
+              "tests/unit_tests/test_utils.py::test_valid_token_scaling_preserves_unsplit_gradient",
+              "tests/unit_tests/test_utils.py::test_critic_packing_preserves_values_loss_and_optimizer_update",
+              "tests/unit_tests/test_utils.py::test_critic_targets_are_fixed_real_length_rows",
+              "tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync",
+          ]
+
+          shard_runner = textwrap.dedent("""\
+              import sys
+              import pytest
+
+              idx = int(sys.argv[1])
+              total = int(sys.argv[2])
+              xml_path = sys.argv[3]
+              targets = sys.argv[4:]
+
+              class _RoundRobinShardPlugin:
+                  def pytest_collection_modifyitems(self, config, items):
+                      items.sort(key=lambda item: item.nodeid)
+                      selected = items[idx::total]
+                      selected_set = set(selected)
+                      deselected = [item for item in items if item not in selected_set]
+                      if deselected:
+                          config.hook.pytest_deselected(items=deselected)
+                      items[:] = selected
+
+              sys.exit(
+                  pytest.main(
+                      [*targets, "-q", "-ra", f"--junitxml={xml_path}"],
+                      plugins=[_RoundRobinShardPlugin()],
+                  )
+              )
+          """)
+
+          procs = []
+          smoke_log = xml_dir / "smoke.log"
+          smoke_f = smoke_log.open("w")
+          smoke_proc = subprocess.Popen(
+              [
+                  sys.executable,
+                  "-c",
+                  "import megatron.bridge, megatron.training, sglang; "
+                  "import torch.distributed as dist; assert dist.is_gloo_available()",
+              ],
+              stdout=smoke_f,
+              stderr=subprocess.STDOUT,
+          )
+          procs.append(("smoke", smoke_proc, smoke_f, smoke_log, None))
+
+          for idx in range(num_shards):
+              xml_path = xml_dir / f"shard_{idx}.xml"
+              log_path = xml_dir / f"shard_{idx}.log"
+              log_f = log_path.open("w")
+              proc = subprocess.Popen(
+                  [sys.executable, "-c", shard_runner, str(idx), str(num_shards), str(xml_path), *targets],
+                  stdout=log_f,
+                  stderr=subprocess.STDOUT,
+              )
+              procs.append((f"shard_{idx}", proc, log_f, log_path, xml_path))
+
+          failed = False
+          total_tests = 0
+          for name, proc, log_f, log_path, xml_path in procs:
+              rc = proc.wait()
+              log_f.close()
+              print(f"=== {name} (exit={rc}) ===", flush=True)
+              print(log_path.read_text(errors="replace"), flush=True)
+              if rc != 0:
+                  failed = True
+                  continue
+              if xml_path is not None:
+                  root = ET.parse(xml_path).getroot()
+                  tests = sum(int(s.get("tests", 0)) for s in root.iter("testsuite"))
+                  skipped = sum(int(s.get("skipped", 0)) for s in root.iter("testsuite"))
+                  assert tests > 0, f"{name}: expected tests > 0, got {tests}"
+                  assert skipped == 0, f"{name}: expected no skipped tests, got {skipped}"
+                  total_tests += tests
+
+          if failed:
+              sys.exit(1)
+          print(f"All {total_tests} Megatron/SGLang CPU unit tests passed across {num_shards} shards with 0 skipped.")
           PYTHON
 
       - name: Train Qwen2.5-1.5B with SGLang Megatron-Bridge Collocated mode

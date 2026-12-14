@@ -108,7 +108,6 @@ jobs:
               - 'rlinf/scheduler/__init__.py'
               - 'rlinf/utils/__init__.py'
               - 'rlinf/workers/__init__.py'
-              - 'toolkits/auto_placement/**'
 
             # -------------------- Docker Sub-filters --------------------
             docker_all: &docker_all
@@ -625,6 +624,11 @@ jobs:
               - 'tests/unit_tests/test_utils.py'
               - 'tests/unit_tests/test_weight_syncer.py'
               - 'tests/unit_tests/test_ckpt_convertor.py'
+            agent_auto_placement: &agent_auto_placement
+              - 'toolkits/auto_placement/**'
+              - 'tests/e2e_tests/auto_placement/**'
+              - 'requirements/agentic/megatron.txt'
+              - 'requirements/agentic/sglang_*.txt'
             agent_reason_filter: &agent
               - *agent_all
               - *agent_megatron
@@ -639,6 +643,7 @@ jobs:
               - *agent_agentlightning
               - *agent_session_unit
               - *agent_mbridge_unit
+              - *agent_auto_placement
 
             # -------------------- SFT Sub-filters --------------------
             sft_all: &sft_all
@@ -745,9 +750,7 @@ jobs:
               - *sft_fastwam
               - *sft_cosmos3
               - *sft_dreamzero
-              - *sft_openpi
               - *sft_vlm
-              - *sft_reward_model
               - *sft_ascend
 
             # -------------------- Offline RL Filter --------------------
@@ -859,6 +862,7 @@ jobs:
               - 'rlinf/runners/async_agent_runner.py'
               - 'rlinf/data/**'
               - 'toolkits/rlt/**'
+              - 'toolkits/auto_placement/**'
               - 'toolkits/cosmos3/convert_checkpoint.py'
               - 'toolkits/openwam/**'
               - 'examples/reward/preprocess_reward_dataset.py'
@@ -907,10 +911,6 @@ jobs:
             scheduler_all: &scheduler_all
               - *shared
               - '.github/workflows/scheduler-tests.yml'
-            scheduler_auto_placement: &scheduler_auto_placement
-              - 'tests/e2e_tests/auto_placement/**'
-              - 'requirements/agentic/megatron.txt'
-              - 'requirements/agentic/sglang_*.txt'
             scheduler_dynamic_scheduler: &scheduler_dynamic_scheduler
               - 'tests/e2e_tests/dynamic_scheduler/**'
               - 'requirements/agentic/megatron.txt'
@@ -942,7 +942,6 @@ jobs:
               - 'tests/e2e_tests/elastic_scaling/**'
             scheduler_test_filter: &scheduler
               - *scheduler_all
-              - *scheduler_auto_placement
               - *scheduler_dynamic_scheduler
               - *scheduler_elastic_scaling
 
@@ -956,6 +955,8 @@ jobs:
               - *embodied
               - *agent
               - *sft
+              - *sft_openpi
+              - *sft_reward_model
               - *offline_rl
               - *scheduler
               - *toolkits_no_ci
@@ -1056,6 +1057,7 @@ jobs:
           AGENT_AGENTLIGHTNING: ${{ steps.filter.outputs.agent_agentlightning }}
           AGENT_SESSION_UNIT: ${{ steps.filter.outputs.agent_session_unit }}
           AGENT_MBRIDGE_UNIT: ${{ steps.filter.outputs.agent_mbridge_unit }}
+          AGENT_AUTO_PLACEMENT: ${{ steps.filter.outputs.agent_auto_placement }}
 
           SFT_ALL: ${{ steps.filter.outputs.sft_all }}
           SFT_VLA_COMMON: ${{ steps.filter.outputs.sft_vla_common }}
@@ -1107,7 +1109,6 @@ jobs:
           EMBODIED_ASCEND: ${{ steps.filter.outputs.embodied_ascend }}
 
           SCHEDULER_ALL: ${{ steps.filter.outputs.scheduler_all }}
-          SCHEDULER_AUTO_PLACEMENT: ${{ steps.filter.outputs.scheduler_auto_placement }}
           SCHEDULER_DYNAMIC_SCHEDULER: ${{ steps.filter.outputs.scheduler_dynamic_scheduler }}
           SCHEDULER_ELASTIC_SCALING: ${{ steps.filter.outputs.scheduler_elastic_scaling }}
         run: |
@@ -1133,7 +1134,13 @@ jobs:
               "docker_filter": suite_flag("DOCKER_FILTER"),
               "unit_test_filter": suite_flag("UNIT_TEST_FILTER"),
               "agent_reason_filter": suite_flag("AGENT_REASON_FILTER"),
-              "embodied_filter": suite_flag("EMBODIED_FILTER"),
+              "embodied_filter": "true" if force_all else any_flag(
+                  "EMBODIED_FILTER",
+                  "SFT_ALL",
+                  "SFT_VLA_COMMON",
+                  "SFT_OPENPI",
+                  "SFT_REWARD_MODEL",
+              ),
               "sft_filter": suite_flag("SFT_FILTER"),
               "offline_rl_filter": suite_flag("OFFLINE_RL_FILTER"),
               "scheduler_test_filter": suite_flag("SCHEDULER_TEST_FILTER"),
@@ -1176,6 +1183,7 @@ jobs:
                   "agentlightning": flag("AGENT_AGENTLIGHTNING"),
                   "session_unit": flag("AGENT_SESSION_UNIT"),
                   "mbridge_unit": flag("AGENT_MBRIDGE_UNIT"),
+                  "auto_placement": flag("AGENT_AUTO_PLACEMENT"),
               },
               "sft_filters": {
                   "all": all_flag("SFT_ALL"),
@@ -1184,9 +1192,7 @@ jobs:
                   "fastwam": flag("SFT_FASTWAM"),
                   "cosmos3": flag("SFT_COSMOS3"),
                   "dreamzero": flag("SFT_DREAMZERO"),
-                  "openpi": flag("SFT_OPENPI"),
                   "vlm": flag("SFT_VLM"),
-                  "reward_model": flag("SFT_REWARD_MODEL"),
                   "ascend": flag("SFT_ASCEND"),
               },
               "embodied_filters": {
@@ -1227,10 +1233,11 @@ jobs:
                   "mlp_cnn": flag("EMBODIED_MLP_CNN"),
                   "sglang": flag("EMBODIED_SGLANG"),
                   "ascend": flag("EMBODIED_ASCEND"),
+                  "sft_openpi": "true" if force_all else any_flag("SFT_ALL", "SFT_VLA_COMMON", "SFT_OPENPI"),
+                  "sft_reward_model": "true" if force_all else any_flag("SFT_ALL", "SFT_REWARD_MODEL"),
               },
               "scheduler_filters": {
                   "all": all_flag("SCHEDULER_ALL"),
-                  "auto_placement": flag("SCHEDULER_AUTO_PLACEMENT"),
                   "dynamic_scheduler": flag("SCHEDULER_DYNAMIC_SCHEDULER"),
                   "elastic_scaling": flag("SCHEDULER_ELASTIC_SCALING"),
               },

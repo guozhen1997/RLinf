@@ -23,7 +23,7 @@ runner:
     experiment_name: ci-test
   max_epochs: 5
   save_interval: 5
-  val_check_interval: 1
+  val_check_interval: 5
   eval_export:
     enabled: True
 

@@ -20,12 +20,12 @@ runner:
     logger_backends: null # tensorboard, wandb, swanlab
 
   # sft runner use the len(dataset) as one epoch
-  max_epochs: 5
-  max_steps: -1
+  max_epochs: -1
+  max_steps: 1
   # eval the model intenval
-  val_check_interval: 50
+  val_check_interval: -1
   # save the model interval
-  save_interval: 50
+  save_interval: -1
   experiment_name: qwen3-vl-4b-megatron-bridge-sft
   output_dir: /workspace/results
   resume_dir: null
@@ -63,7 +63,7 @@ actor:
 
   micro_batch_size: 4
   eval_batch_size: 1
-  global_batch_size: 256
+  global_batch_size: 8
   seed: 42
 
   model:
@@ -124,7 +124,7 @@ actor:
     lr_warmup_iters: 1
     min_lr: 0.0
     lr_decay_style: cosine
-    lr_decay_iters: ${runner.max_epochs}
+    lr_decay_iters: 1
     start_weight_decay: 0.01
     end_weight_decay: 0.01
     weight_decay_incr_style: constant

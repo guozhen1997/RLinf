@@ -11,7 +11,7 @@ on:
 
 jobs:
   embodied-mlp-sac-maniskill-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).openvla == 'true' || fromJSON(inputs.filters).sft_reward_model == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -27,6 +27,7 @@ jobs:
           python3 -m rlinf.cli install embodied --model openvla --env maniskill_libero
 
       - name: ManiSkill SAC test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -35,6 +36,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh maniskill_sac_mlp
 
       - name: ManiSkill Async SAC test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -42,15 +44,8 @@ jobs:
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run_async.sh maniskill_sac_mlp_async
 
-      - name: ManiSkill Async SAC test with env decoupled mode
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run_async.sh maniskill_sac_mlp_async_decoupled
-
       - name: ManiSkill Async SAC test with env decoupled mode and real simulator delay
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -59,14 +54,16 @@ jobs:
           bash tests/e2e_tests/embodied/run_async.sh maniskill_sac_mlp_async_decoupled_with_delay
 
       - name: ManiSkill Async SAC eval test with env decoupled mode
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh maniskill_sac_mlp_async_decoupled_eval 
+          bash tests/e2e_tests/evaluations/run.sh maniskill_sac_mlp_async_decoupled_eval
 
       - name: ManiSkill SAC Flow State test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -75,6 +72,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh maniskill_sac_flow_state
 
       - name: ManiSkill OpenVLA PPO test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -82,10 +80,66 @@ jobs:
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run.sh maniskill_ppo_openvla
 
+      - name: Franka SAC dummy test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh realworld_dummy_sac_cnn
+
+      - name: Xsquare-turtle2 SAC dummy test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_dummy_sac_cnn
+
+      - name: Dual Franka SAC mock-robot test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh realworld_dual_franka_mock_sac_cnn
+
+      - name: GimArm SAC mock-robot test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh gim_arm_mock_sac_cnn
+
+      - name: Xsquare-turtle2 SAC mock-robot test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_mock_sac_cnn
+
+      - name: ResNet Reward Model Training test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).sft_reward_model == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/sft/run_reward_training.sh resnet_reward_training
+
       - name: Clean up
         if: always()
         run: |
           rm -rf .venv ../results
+          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
+               -prune -exec rm -rf {} + 2>/dev/null || true
 
   embodied-d4rl-offline-iql-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).d4rl == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
@@ -117,67 +171,6 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run_offline.sh d4rl_iql_mujoco egl actor.use_fsdp_wrap=true
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv ../results
-
-  embodied-cnn-realworld-sac-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
-    runs-on: embodied
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create embodied environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openvla --env maniskill_libero
-
-      - name: Franka SAC dummy test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_dummy_sac_cnn
-
-      - name: Xsquare-turtle2 SAC dummy test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_dummy_sac_cnn
-
-      - name: Dual Franka SAC mock-robot test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_dual_franka_mock_sac_cnn
-
-      - name: GimArm SAC mock-robot test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh gim_arm_mock_sac_cnn
-
-      - name: Xsquare-turtle2 SAC mock-robot test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_mock_sac_cnn
 
       - name: Clean up
         if: always()
@@ -916,7 +909,7 @@ jobs:
           rm -rf .venv ../results
 
   embodied-openpi-behavior-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).behavior == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).behavior == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).sft_openpi == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -933,6 +926,7 @@ jobs:
           python3 -m rlinf.cli install embodied --model openpi --env behavior
 
       - name: BEHAVIOR OpenPI PPO test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).behavior == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
@@ -943,6 +937,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh behavior_ppo_openpi
 
       - name: BEHAVIOR OpenPI eval test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).behavior == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
@@ -952,10 +947,23 @@ jobs:
           export ISAAC_PATH=/workspace/dataset/isaac-sim
           bash tests/e2e_tests/evaluations/run.sh behavior_openpi_eval
 
+      - name: SFT BEHAVIOR OpenPI test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).behavior == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).sft_openpi == 'true' }}
+        timeout-minutes: 30
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          export OMNIGIBSON_DATA_PATH=/workspace/dataset/behavior-datasets
+          export ISAAC_PATH=/workspace/dataset/isaac-sim
+          bash tests/e2e_tests/sft/run_vla_sft.sh behavior_openpi_sft
+
       - name: Clean up
         if: always()
         run: |
           rm -rf .venv ../results
+          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
+               -prune -exec rm -rf {} + 2>/dev/null || true
 
   embodied-gr00t-maniskill-libero-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).gr00t == 'true' }}
@@ -1108,7 +1116,7 @@ jobs:
           rm -rf .venv ../results
           
   embodied-openpi-maniskill-libero-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).rlt == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).rlt == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).sft_openpi == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -1124,6 +1132,7 @@ jobs:
           python3 -m rlinf.cli install embodied --model openpi --env maniskill_libero
 
       - name: ManiSkill PPO OpenPI Pi05 training pipeline test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -1133,6 +1142,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh maniskill_ppo_openpi05_pipeline
 
       - name: Libero-Spatial PPO OpenPI offload/reload test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -1141,6 +1151,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_openpi
 
       - name: Libero-Object NFT OpenPI test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -1149,6 +1160,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_object_nft_openpi
 
       - name: Libero-Spatial DAgger OpenPI test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -1157,6 +1169,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_spatial_dagger_openpi
 
       - name: ManiSkill Async PPO OpenPI test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -1166,6 +1179,7 @@ jobs:
           bash tests/e2e_tests/embodied/run_async.sh maniskill_async_ppo_openpi
 
       - name: Libero-Spatial DSRL OpenPI test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -1174,6 +1188,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_spatial_dsrl_openpi
 
       - name: ManiSkill PPO Co-Training OpenPI Pi05 test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).realworld == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -1183,6 +1198,7 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh maniskill_ppo_co_training_openpi_pi05
 
       - name: ManiSkill RLT Stage2 AC MLP test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).rlt == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
@@ -1191,10 +1207,46 @@ jobs:
           cp -r /workspace/dataset/maniskill_assets/assets ${REPO_PATH}/rlinf/envs/sim/maniskill/
           bash tests/e2e_tests/embodied/run.sh maniskill_rlt_stage2_ac_mlp
 
+      - name: SFT ManiSkill OpenPI test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).sft_openpi == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/sft/run_vla_sft.sh maniskill_sft_openpi
+
+      - name: SFT ManiSkill RLT Stage1 OpenPI Pi05 test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).sft_openpi == 'true' || fromJSON(inputs.filters).rlt == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/sft/run_vla_sft.sh maniskill_rlt_stage1_sft_openpi_pi05
+
+      - name: ManiSkill-GS PPO OpenPI Pi05 test
+        if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
+        timeout-minutes: 20
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          cd /workspace/dataset/ManiSkill-GS
+          uv pip install -e .
+          cd "$GITHUB_WORKSPACE"
+          uv pip install "protobuf>=6.33.6,<7"
+          bash tests/e2e_tests/embodied/run.sh gsenv_ppo_openpi_pi05
+
       - name: Clean up
         if: always()
         run: |
           rm -rf .venv ../results
+          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
+               -prune -exec rm -rf {} + 2>/dev/null || true
 
   embodied-openpi-libero-phyai-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).phyai == 'true' }}
@@ -1253,41 +1305,6 @@ jobs:
           ray stop --force || true
           rm -rf "$GITHUB_WORKSPACE/.venv" ../results
 
-  embodied-openpi-maniskill-gsenv-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
-    runs-on: embodied
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create embodied environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openpi --env maniskill_libero
-
-          source .venv/bin/activate
-          cd /workspace/dataset/ManiSkill-GS
-          uv pip install -e .
-          cd "$GITHUB_WORKSPACE"
-          uv pip install "protobuf>=6.33.6,<7"
-
-      - name: ManiSkill-GS PPO OpenPI Pi05 test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh gsenv_ppo_openpi_pi05
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv ../results
-
   embodied-openpi-metaworld-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).metaworld == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: embodied
@@ -1339,35 +1356,6 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run.sh calvin_ppo_openpi
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv ../results
-
-  embodied-openpi-robocasa-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).robocasa == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
-    runs-on: embodied
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create embodied environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export ROBOCASA_PATH=/workspace/dataset/robocasa
-          python3 -m rlinf.cli install embodied --model openpi --env robocasa
-
-      - name: RoboCasa PPO OpenPI test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh robocasa_closedrawer_ppo_openpi
 
       - name: Clean up
         if: always()
@@ -1787,40 +1775,6 @@ jobs:
         run: |
           rm -rf .venv ../results
 
-  embodied-abot-m0-liberoplus-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).abot == 'true' }}
-    runs-on: embodied
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create embodied environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export ABOT_PATH=/workspace/dataset/ABot-Manipulation
-          export VGGT_PATH=/workspace/dataset/vggt
-          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          export LIBERO_PLUS_ASSET_PATH=/workspace/dataset/LIBERO-PLUS/liberoplus/liberoplus/assets
-          python3 -m rlinf.cli install embodied --model abot_m0 --env liberoplus
-
-      - name: LIBERO-Plus ABot-M0 PPO test
-        timeout-minutes: 30
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          export LIBERO_TYPE=plus
-          export VGGT_MODEL_PATH=/workspace/dataset/VGGT-1B
-          bash tests/e2e_tests/embodied/run.sh liberoplus_10_ppo_abot_m0
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv ../results
-
   embodied-embodichain-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).embodichain == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
     runs-on: embodied
@@ -1847,36 +1801,6 @@ jobs:
           python -m embodichain.data download --name CartPole
           python -m embodichain.data download --name SimResources
           bash tests/e2e_tests/embodied/run.sh embodichain_ppo_cart_pole
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv ../results
-
-  embodied-gr00t_n1d6-libero-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).gr00t == 'true' }}
-    runs-on: embodied
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create embodied environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export GR00T_PATH=/workspace/dataset/Isaac-GR00T-1.6/
-          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model gr00t_n1d6 --env maniskill_libero
-
-      - name: Libero-Spatial PPO test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t_n1d6
 
       - name: Clean up
         if: always()

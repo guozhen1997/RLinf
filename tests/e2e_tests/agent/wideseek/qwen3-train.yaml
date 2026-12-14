@@ -28,10 +28,10 @@ runner:
   val_check_interval: 1
   save_interval: -1
 
-  seq_length: 10000
+  seq_length: 3072
 
   enable_dynamic_batch_size: True
-  max_tokens_per_mbs: 10000
+  max_tokens_per_mbs: 4096
 
   resume_dir: null
   experiment_name: wideseek-qwen3-train
@@ -90,9 +90,9 @@ algorithm:
 
 data:
   type: wideseek_r1
-  max_prompt_length: 4096
+  max_prompt_length: 2048
   filter_prompt_by_length: True
-  rollout_batch_size: 32
+  rollout_batch_size: 8
   val_rollout_batch_size: null
   num_workers: 2
   prompt_key: question
@@ -113,9 +113,9 @@ agentloop:
   group_name: "AgentLoopGroup"
   toolcall_parser: "wideseek_r1-qwen"
   workflow: mas
-  max_planner_turns: 3
-  max_worker_turns: 3
-  max_sa_turns: 5
+  max_planner_turns: 2
+  max_worker_turns: 2
+  max_sa_turns: 2
   print_outputs: False # whether to print the outputs (token ids, texts, tool calls, etc.) of agent loop worker.
   max_workers_per_planner: 3
   max_toolcall_per_worker: 3
@@ -184,7 +184,7 @@ rollout:
   tensor_parallel_size: 1
   pipeline_parallel_size: 1
   max_running_requests: 64      # the maximum number of running requests in the rollout engine.
-  cuda_graph_max_bs: 32        # the maximum batch size for cuda graph. If the batch size is larger than this, cuda graph will not be used.
+  cuda_graph_max_bs: 16        # the maximum batch size for cuda graph. If the batch size is larger than this, cuda graph will not be used.
 
   validate_weight_first_sync: False # validate the weight norm between load model and first sync.
   validate_weight: False        # whether to send all weights at first for weight comparison.

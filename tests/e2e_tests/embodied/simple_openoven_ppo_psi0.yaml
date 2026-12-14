@@ -63,8 +63,8 @@ env:
     seed: 0
     group_size: ${algorithm.group_size}
     rollout_epoch: 1
-    max_episode_steps: 47
-    max_steps_per_rollout_epoch: 48
+    max_episode_steps: 23
+    max_steps_per_rollout_epoch: 24
     reset_dataset:
       path: /workspace/dataset/psi0_simple/reset-states/G1WholebodyOpenOvenTeleop-v0
       format: lerobot
@@ -76,7 +76,7 @@ env:
       sim_mode: mujoco_isaac
       headless: true
       render_hz: 50
-      stabilization_steps: 300
+      stabilization_steps: 20
     video_cfg:
       save_video: false
       info_on_video: false
@@ -98,7 +98,7 @@ actor:
   group_name: ActorGroup
   training_backend: fsdp
   micro_batch_size: 1
-  global_batch_size: 4
+  global_batch_size: 2
   seed: 42
   enable_offload: true
   model:
@@ -108,6 +108,7 @@ actor:
     psi0:
       sampler: stochastic_transition
       stochastic_noise_scale: 1.0
+      num_inference_steps: 3
   optim:
     lr: 5.0e-6
     value_lr: 1.0e-4

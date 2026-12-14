@@ -115,45 +115,6 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
 
-  sft-maniskill-openpi-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
-    runs-on: embodied
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create sft environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openpi --env maniskill_libero
-
-      - name: SFT ManiSkill OpenPI test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vla_sft.sh maniskill_sft_openpi
-
-      - name: SFT ManiSkill RLT Stage1 OpenPI Pi05 test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_vla_sft.sh maniskill_rlt_stage1_sft_openpi_pi05
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv ../results
-          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
-               -prune -exec rm -rf {} + 2>/dev/null || true
-
   sft-fastwam-libero-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).fastwam == 'true' }}
     runs-on: embodied
@@ -200,40 +161,6 @@ jobs:
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
 
-  sft-openpi-behavior-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vla_common == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
-    runs-on: embodied
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create sft environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export BEHAVIOR_PATH=/workspace/dataset/BEHAVIOR-1K
-          export ISAAC_SIM_WHEEL_PATH=/workspace/dataset/isaac_sim_wheels
-          python3 -m rlinf.cli install embodied --model openpi --env behavior
-
-      - name: SFT BEHAVIOR OpenPI test
-        timeout-minutes: 30
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          export OMNIGIBSON_DATA_PATH=/workspace/dataset/behavior-datasets
-          export ISAAC_PATH=/workspace/dataset/isaac-sim
-          bash tests/e2e_tests/sft/run_vla_sft.sh behavior_openpi_sft
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv ../results
-          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
-               -prune -exec rm -rf {} + 2>/dev/null || true
-
   sft-robo2vlm-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
     runs-on: reason
@@ -275,37 +202,6 @@ jobs:
           export CUDA_DEVICE_MAX_CONNECTIONS=1
           bash tests/e2e_tests/sft/run_vlm_sft.sh robo2vlm_sft_megatron_bridge_train
           rm -rf /workspace/results/qwen3_vl_megatron_sft/
-
-      - name: Clean up
-        if: always()
-        run: |
-          rm -rf .venv ../results
-          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
-               -prune -exec rm -rf {} + 2>/dev/null || true
-
-  sft-maniskill-reward-model-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).reward_model == 'true' }}
-    runs-on: embodied
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-
-      - name: Create reward model environment
-        run: |
-          unset UV_DEFAULT_INDEX PYTHONPATH
-          export UV_PATH=/workspace/dataset/.uv
-          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
-          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openvla --env maniskill_libero
-
-      - name: ResNet Reward Model Training test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/sft/run_reward_training.sh resnet_reward_training
 
       - name: Clean up
         if: always()

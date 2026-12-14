@@ -28,7 +28,7 @@ runner:
   val_check_interval: 0
   save_interval: 0
 
-  seq_length: 6144
+  seq_length: 2048
 
   enable_dynamic_batch_size: True
   max_tokens_per_mbs: 11008
@@ -73,7 +73,7 @@ algorithm:
     top_k: 1000000
     top_p: 1.0
     repetition_penalty: 1.0
-    max_new_tokens: 2048
+    max_new_tokens: 512
 
 inference:
   model_type: ${rollout.model.model_type}
@@ -137,10 +137,10 @@ rollout:
 
 data:
   type: math
-  max_prompt_length: 4096
+  max_prompt_length: 1536
   filter_prompt_by_length: False
   # E2E: smaller batch than example base
-  rollout_batch_size: 16
+  rollout_batch_size: 8
   val_rollout_batch_size: null
   num_workers: 8
   prompt_key: question

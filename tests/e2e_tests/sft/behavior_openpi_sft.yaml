@@ -26,7 +26,7 @@ runner:
   max_epochs: -1
   max_steps: 1
   val_check_interval: -1
-  save_interval: 10
+  save_interval: -1
 
 data:
   # Minimal CI fixture (see the ci_behavior README): the task-0000 subset staged

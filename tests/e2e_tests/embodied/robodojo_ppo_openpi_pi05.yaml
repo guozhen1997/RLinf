@@ -67,8 +67,8 @@ env:
     auto_reset: true
     ignore_terminations: false
     enable_offload: false
-    max_episode_steps: 50
-    max_steps_per_rollout_epoch: 50
+    max_episode_steps: 10
+    max_steps_per_rollout_epoch: 10
     state_action_order: aloha
     seeds_path: null
     task_config:
@@ -80,8 +80,8 @@ env:
     ignore_terminations: false
     enable_offload: false
     is_eval: true
-    max_episode_steps: 50
-    max_steps_per_rollout_epoch: 50
+    max_episode_steps: 10
+    max_steps_per_rollout_epoch: 10
     state_action_order: aloha
     seeds_path: ${oc.env:REPO_PATH}/rlinf/envs/sim/robodojo/seeds/eval_seeds.json
     task_config:
@@ -107,8 +107,8 @@ actor:
   model:
     model_path: /workspace/dataset/robodojo/ckpt/RoboDojo/Pi_05_robodojo_arx_x5
     action_dim: 14
-    num_action_chunks: 50
-    num_steps: 10
+    num_action_chunks: 10
+    num_steps: 3
     add_value_head: true
     openpi_data:
       adapt_to_pi: false

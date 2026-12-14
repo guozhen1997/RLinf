@@ -29,7 +29,7 @@ runner:
     experiment_name: "ci-test"
     logger_backends: null
 
-  max_epochs: 2
+  max_epochs: 1
   max_steps: -1
 
   only_eval: False
@@ -68,13 +68,13 @@ algorithm:
   gamma: 0.99
   gae_lambda: 0.9
 data:
-  rollout_batch_size: 32
+  rollout_batch_size: 8
 
 env:
   train:
     rollout_epoch: 1
     env_type: maniskill
-    total_num_envs: 32
+    total_num_envs: 8
     wrap_obs_mode: simple
     use_full_state: True
     auto_reset: True
@@ -84,8 +84,8 @@ env:
     seed: 0
     group_size: 1
     use_fixed_reset_state_ids: False
-    max_steps_per_rollout_epoch: 50
-    max_episode_steps: 50
+    max_steps_per_rollout_epoch: 10
+    max_episode_steps: 10
     video_cfg:
       save_video: False
       info_on_video: True
@@ -100,7 +100,7 @@ env:
       sim_config:
         sim_freq: 100
         control_freq: 20
-      max_episode_steps: 50
+      max_episode_steps: 10
       sensor_configs:
         shader_pack: minimal
         width: 224
@@ -124,8 +124,8 @@ env:
     seed: 0
     group_size: 1
     use_fixed_reset_state_ids: True
-    max_steps_per_rollout_epoch: 50
-    max_episode_steps: 50
+    max_steps_per_rollout_epoch: 10
+    max_episode_steps: 10
     video_cfg:
       save_video: True
       info_on_video: True

@@ -26,15 +26,15 @@ runner:
     logger_backends: null # tensorboard, wandb, swanlab
 
   max_epochs: 1
-  max_steps: -1
+  max_steps: 1
 
   val_check_interval: 1
   save_interval: -1
 
-  seq_length: 2560
+  seq_length: 1536
 
   enable_dynamic_batch_size: False
-  max_tokens_per_mbs: 2560
+  max_tokens_per_mbs: 1536
 
   resume_dir: null
   experiment_name: online-ppo-1.5b-pipeline
@@ -109,7 +109,7 @@ algorithm:
 
 data:
   max_prompt_length: 1024
-  rollout_batch_size: 16
+  rollout_batch_size: 8
   seed: 1234
 
 

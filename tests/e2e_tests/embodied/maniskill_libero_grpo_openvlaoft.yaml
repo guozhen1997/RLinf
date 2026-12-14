@@ -30,9 +30,9 @@ runner:
     log_path: /workspace/results/maniskill_libero_grpo_openvlaoft
     project_name: rlinf
     experiment_name: "ci-test"
-    logger_backends: ["tensorboard"] # wandb, swanlab
+    logger_backends: null # tensorboard, wandb, swanlab
 
-  max_epochs: 2
+  max_epochs: 1
   max_steps: -1
 
   only_eval: False
@@ -76,17 +76,17 @@ env:
     # horizons and epochs.
     envs:
       libero_goal:
-        total_num_envs: 8
-        rollout_epoch: 2
+        total_num_envs: 4
+        rollout_epoch: 1
         max_episode_steps: 8
         max_steps_per_rollout_epoch: 8
         group_size: ${algorithm.group_size}
         reset_gripper_open: False
       maniskill:
-        total_num_envs: 8
+        total_num_envs: 4
         rollout_epoch: 1
-        max_episode_steps: 24
-        max_steps_per_rollout_epoch: 24
+        max_episode_steps: 16
+        max_steps_per_rollout_epoch: 16
         group_size: ${algorithm.group_size}
         unnorm_key: bridge_orig
   eval:
@@ -141,7 +141,7 @@ actor:
   training_backend: "fsdp"
 
   micro_batch_size: 2
-  global_batch_size: 20
+  global_batch_size: 4
   seed: 1234
   enable_offload: True
 

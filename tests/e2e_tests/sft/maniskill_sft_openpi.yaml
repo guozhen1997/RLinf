@@ -27,7 +27,7 @@ runner:
   max_epochs: -1
   max_steps: 1
   val_check_interval: -1
-  save_interval: 10
+  save_interval: -1
 
 data:
   train_data_paths: "/workspace/dataset/data/sft-ci-data/physical-intelligence/maniskill/"

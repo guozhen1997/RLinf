@@ -32,7 +32,7 @@ runner:
   val_check_interval: 1
   save_interval: -1
 
-  seq_length: 8192
+  seq_length: 1024
 
   enable_dynamic_batch_size: False
   max_tokens_per_mbs: 28672
@@ -144,9 +144,9 @@ rollout:
 data:
   type: math
   dataset_name: boba
-  max_prompt_length: 1024
+  max_prompt_length: 512
   filter_prompt_by_length: True
-  rollout_batch_size: 16
+  rollout_batch_size: 8
   val_rollout_batch_size: null
   num_workers: 2
   prompt_key: prompt

@@ -37,7 +37,7 @@ runner:
 algorithm:
   normalize_advantages: True
   kl_penalty: kl
-  group_size: 4
+  group_size: 2
   reward_type: action_level
   logprob_type: token_level
   entropy_type: token_level
@@ -62,7 +62,7 @@ env:
   group_name: "EnvGroup"
   train:
     rollout_epoch: 1
-    total_num_envs: 16
+    total_num_envs: 8
     max_episode_steps: 8
     max_steps_per_rollout_epoch: 8
     reward_coef: ${algorithm.reward_coef}
@@ -103,8 +103,8 @@ rollout:
 actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
-  micro_batch_size: 4
-  global_batch_size: 16
+  micro_batch_size: 2
+  global_batch_size: 8
   seed: 1234
   enable_offload: True
   model:

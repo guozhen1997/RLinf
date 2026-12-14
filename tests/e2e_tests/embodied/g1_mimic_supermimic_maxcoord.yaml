@@ -20,8 +20,8 @@ runner:
   logger:
     log_path: /workspace/results/g1_mimic_supermimic_maxcoord
     experiment_name: ci-test
-  max_epochs: 5
-  save_interval: 5
+  max_epochs: 2
+  save_interval: -1
 
 algorithm:
   replay_length: 32

@@ -32,7 +32,7 @@ runner:
   val_check_interval: 1
   save_interval: -1
 
-  seq_length: 8192
+  seq_length: 1024
 
   enable_dynamic_batch_size: False
   max_tokens_per_mbs: 28672
@@ -139,14 +139,14 @@ rollout:
   print_outputs: False         # whether to print the outputs (token ids, texts, etc.) of rollout engine.
 
   max_running_requests: 64 # the maximum number of running requests in rollout engine.
-  cuda_graph_max_bs: 128 # the maximum batch size for cuda graph. If the batch size is larger than this, cuda graph will not be used.
+  cuda_graph_max_bs: 16 # the maximum batch size for cuda graph. If the batch size is larger than this, cuda graph will not be used.
 
 data:
   type: math
   dataset_name: boba
-  max_prompt_length: 1024
+  max_prompt_length: 512
   filter_prompt_by_length: True
-  rollout_batch_size: 16
+  rollout_batch_size: 8
   val_rollout_batch_size: null
   num_workers: 2
   prompt_key: prompt
