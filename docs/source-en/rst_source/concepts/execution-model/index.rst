@@ -28,6 +28,8 @@ workers exchange work.
      - Symmetric connections, dual-plane P2P/broadcast transfers, and async work handles.
    * - :doc:`HTTP Transport <../http_transport>`
      - Zero-pickle HTTP transport with automatic SHM, TCP, IPC, and CCL upgrades.
+   * - :doc:`Environment Server and Sandboxes <../env_server>`
+     - Unified client-server runtime, multi-slot GPU sharing, and pure-Python sandboxes.
 
 .. toctree::
    :hidden:
@@ -41,3 +43,4 @@ workers exchange work.
    Session Server Architecture <../session_server_architecture>
    Connection and P2P Communication <../collective>
    HTTP Transport <../http_transport>
+   Environment Server and Sandboxes <../env_server>

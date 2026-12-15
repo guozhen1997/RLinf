@@ -132,4 +132,5 @@ RLinf 的思路是将 **HTTP 控制面** 与 **自动加速数据面** 分离。
 --------
 
 - 了解共用调度传输底座的异步队列与集群通信机制，见 :doc:`channel` 与 :doc:`collective`\ 。
+- 了解环境服务与纯 Python 沙箱如何搭建在这套传输层之上，见 :doc:`env_server`\ 。
 - 查看 worker 上的 HTTP 生命周期接口，见 :doc:`../reference/api/worker`\ 。

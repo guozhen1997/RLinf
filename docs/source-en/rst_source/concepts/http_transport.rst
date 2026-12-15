@@ -130,4 +130,5 @@ Where to Go Next
 ----------------
 
 - See how worker queues and peer connections build on the shared scheduler data plane in :doc:`channel` and :doc:`collective`.
+- See how environment servers and pure-Python sandboxes layer on this transport in :doc:`env_server`.
 - See worker HTTP lifecycle methods in :doc:`../reference/api/worker`.
