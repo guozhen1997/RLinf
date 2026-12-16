@@ -91,6 +91,7 @@ def build_libero_task_specs(
                 continue
             specs.append(
                 {
+                    "env_name": embodiment,
                     "embodiment": embodiment,
                     "task_suite_name": str(task_suite_name),
                     "source_suite": source_suite,
@@ -158,6 +159,7 @@ def build_robodojo_task_specs(
                 continue
             specs.append(
                 {
+                    "env_name": embodiment,
                     "embodiment": embodiment,
                     "task_name": task_name,
                     "task_id": task_idx,
@@ -174,26 +176,121 @@ def build_robodojo_task_specs(
     return specs
 
 
-def _interleave_specs(
-    primary: list[dict[str, Any]], secondary: list[dict[str, Any]]
+def _interleave_weighted(
+    groups: list[list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
-    """Deterministically interleave two spec lists in proportion to their lengths."""
-    if not primary:
-        return list(secondary)
-    if not secondary:
-        return list(primary)
-    total = len(primary) + len(secondary)
+    """Deterministically interleave N spec lists in proportion to their lengths."""
+    non_empty = [list(g) for g in groups if g]
+    if not non_empty:
+        return []
+    if len(non_empty) == 1:
+        return non_empty[0]
+    total = sum(len(g) for g in non_empty)
+    cursors = [0] * len(non_empty)
     out: list[dict[str, Any]] = []
-    i = j = 0
     for step in range(total):
-        target_secondary = int(round((step + 1) * len(secondary) / total))
-        if j < len(secondary) and (i >= len(primary) or j < target_secondary):
-            out.append(secondary[j])
-            j += 1
-        else:
-            out.append(primary[i])
-            i += 1
+        # Smooth weighted interleaving (deficit-based): pick the group furthest
+        # behind its target share `(step + 1) * len(g) / total`.
+        best_idx = -1
+        best_deficit = -float("inf")
+        for idx, g in enumerate(non_empty):
+            if cursors[idx] >= len(g):
+                continue
+            target = (step + 1) * len(g) / total
+            deficit = target - cursors[idx]
+            if deficit > best_deficit:
+                best_deficit = deficit
+                best_idx = idx
+        out.append(non_empty[best_idx][cursors[best_idx]])
+        cursors[best_idx] += 1
     return out
+
+
+def build_specs_for_env(
+    env_name: str,
+    env_entry: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Build episode specs for one normalized entry from ``envs:`` config."""
+    embodiment = str(env_entry.get("embodiment") or env_name).strip().lower()
+    env_cfg = dict(env_entry.get("env_cfg") or env_entry)
+
+    if env_cfg.get("specs") is not None:
+        raw_specs = [dict(s) for s in env_cfg["specs"]]
+    elif embodiment == "libero":
+        raw_specs = build_libero_task_specs(
+            str(env_cfg.get("task_suite_name", "libero_gso")),
+            task_id_filter=env_cfg.get("task_id_filter"),
+            specific_reset_id=env_cfg.get("specific_reset_id"),
+            embodiment="libero",
+        )
+    elif embodiment == "robodojo":
+        tasks = env_cfg.get("tasks") or env_cfg.get("task_suite_name")
+        raw_specs = build_robodojo_task_specs(
+            tasks,
+            seeds_path=env_cfg.get("seeds_path"),
+            num_layouts_per_task=int(env_cfg.get("num_layouts_per_task", 50)),
+            specific_reset_id=env_cfg.get("specific_reset_id"),
+            embodiment="robodojo",
+        )
+    else:
+        tasks = env_cfg.get("tasks") or env_cfg.get("task_suite_name")
+        if tasks is None:
+            raise ValueError(
+                f"Custom env {env_name!r} requires 'specs', 'tasks', or 'task_suite_name'."
+            )
+        raw_specs = build_robodojo_task_specs(
+            tasks,
+            seeds_path=env_cfg.get("seeds_path"),
+            num_layouts_per_task=int(env_cfg.get("num_layouts_per_task", 50)),
+            specific_reset_id=env_cfg.get("specific_reset_id"),
+            embodiment=embodiment,
+        )
+
+    normalized_name = str(env_name).strip().lower()
+    return [
+        {
+            **spec,
+            "env_name": normalized_name,
+            "embodiment": spec.get("embodiment", embodiment),
+        }
+        for spec in raw_specs
+    ]
+
+
+def build_multi_env_task_specs(
+    envs_cfg: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build and proportionally balance episode specs across N configured environments."""
+    per_env_specs: list[list[dict[str, Any]]] = []
+    weights: list[float] = []
+    for env_name, env_entry in envs_cfg.items():
+        specs = build_specs_for_env(env_name, env_entry)
+        w = float(env_entry.get("mix_weight", 1.0))
+        if w <= 0.0:
+            raise ValueError(
+                f"mix_weight for env {env_name!r} must be positive, got {w!r}"
+            )
+        per_env_specs.append(specs)
+        weights.append(w)
+
+    if not per_env_specs:
+        raise ValueError("envs_cfg must define at least one enabled environment")
+    if len(per_env_specs) == 1:
+        return per_env_specs[0]
+
+    total_w = sum(weights)
+    shares = [w / total_w for w in weights]
+    # Scale total dataset size so every env keeps at least all of its own specs
+    # without dropping any task/layout while matching normalized mix_weight shares.
+    base_total = max(
+        math.ceil(len(specs) / share) for specs, share in zip(per_env_specs, shares)
+    )
+    balanced: list[list[dict[str, Any]]] = []
+    for specs, share in zip(per_env_specs, shares):
+        target_n = max(len(specs), int(round(base_total * share)))
+        expanded = (specs * math.ceil(target_n / len(specs)))[:target_n]
+        balanced.append(expanded)
+    return _interleave_weighted(balanced)
 
 
 def build_mixed_task_specs(
@@ -206,12 +303,7 @@ def build_mixed_task_specs(
     num_layouts_per_task: int = 50,
     specific_reset_id: Optional[int] = None,
 ) -> list[dict[str, Any]]:
-    """Combine LIBERO and RoboDojo episode specs with optional ratio balancing.
-
-    When ``robodojo_mix_ratio`` is set in ``(0, 1)``, upsamples whichever side
-    is smaller so the dataset proportions match the requested RoboDojo ratio
-    without dropping any task or layout from either benchmark.
-    """
+    """Combine LIBERO and RoboDojo episode specs with optional ratio balancing."""
     libero_specs = build_libero_task_specs(
         libero_task_suite_name,
         task_id_filter=task_id_filter,
@@ -234,24 +326,22 @@ def build_mixed_task_specs(
             )
         n_lib = len(libero_specs)
         n_rd = len(robodojo_specs)
-        # Target n_rd_out / (n_lib_out + n_rd_out) ≈ ratio without dropping specs.
         target_rd = max(n_rd, int(round(n_lib * ratio / (1.0 - ratio))))
         target_lib = max(n_lib, int(round(target_rd * (1.0 - ratio) / ratio)))
         lib_expanded = (libero_specs * math.ceil(target_lib / n_lib))[:target_lib]
         rd_expanded = (robodojo_specs * math.ceil(target_rd / n_rd))[:target_rd]
-        return _interleave_specs(lib_expanded, rd_expanded)
+        return _interleave_weighted([lib_expanded, rd_expanded])
 
-    return _interleave_specs(libero_specs, robodojo_specs)
+    return _interleave_weighted([libero_specs, robodojo_specs])
 
 
 class EmbodiedTaskDataset(Dataset):
-    """PyTorch Dataset of embodied episode specifications for RolloutBuffer.
+    """PyTorch Dataset of multi-environment embodied episode specs for RolloutBuffer.
 
-    Supports pure LIBERO, pure RoboDojo, and mixed LIBERO + RoboDojo Stage 3
-    training runs. Each item encodes the episode specification (including its
-    per-episode ``embodiment``) as JSON in ``answer`` and carries a 1-token
-    placeholder ``prompt`` so ``RolloutBufferWorker`` can issue, filter, and
-    admit embodied groups identically to text agentic tasks.
+    Supports single-env (LIBERO or RoboDojo) and arbitrary N-env training runs
+    configured via ``envs_cfg`` (from top-level ``envs:`` YAML). Each item
+    encodes its per-episode spec (including ``env_name`` and ``embodiment``) as
+    JSON in ``answer``.
     """
 
     def __init__(
@@ -265,6 +355,7 @@ class EmbodiedTaskDataset(Dataset):
         specific_reset_id: Optional[int] = None,
         seeds_path: Optional[str] = None,
         num_layouts_per_task: int = 50,
+        envs_cfg: Optional[dict[str, dict[str, Any]]] = None,
         specs: Optional[list[dict[str, Any]]] = None,
         min_size: int = 1,
     ) -> None:
@@ -273,6 +364,8 @@ class EmbodiedTaskDataset(Dataset):
             if not specs:
                 raise ValueError("specs must be non-empty when provided explicitly")
             base_specs = [dict(spec) for spec in specs]
+        elif envs_cfg is not None:
+            base_specs = build_multi_env_task_specs(envs_cfg)
         elif emb in _MIXED_EMBODIMENTS or (
             robodojo_tasks is not None and emb == "libero"
         ):

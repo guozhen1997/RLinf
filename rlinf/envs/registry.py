@@ -64,6 +64,18 @@ class EnvRegistry:
             network=False,
             resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
         ),
+        "libero_vlm": EnvManifest(
+            name="libero_vlm",
+            mode="session",
+            sandbox="venv",
+            loader="rlinf.envs.sim.libero.vlm_env:LiberoVlmEnv",
+        ),
+        "robodojo_vlm": EnvManifest(
+            name="robodojo_vlm",
+            mode="session",
+            sandbox="venv",
+            loader="rlinf.envs.sim.robodojo.vlm_env:RoboDojoCohortVlmEnv",
+        ),
     }
 
     @classmethod

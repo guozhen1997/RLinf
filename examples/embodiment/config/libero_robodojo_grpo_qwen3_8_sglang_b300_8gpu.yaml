@@ -1,20 +1,19 @@
 # Single-node 8xB300 (275 GiB SXM6) Stage 3 configuration for Qwen3.8-27B
 # async VLM-as-Policy RL mixing LIBERO-All (40 tasks) and RoboDojo dual-arm
-# ARX X5 manipulation tasks via the unified JSON tool-call protocol
-# (`pixel_to_3d`, `move_to`, `move_delta`, `set_gripper`, coord ruler, feedback).
+# ARX X5 manipulation tasks over RLinf's unified EnvServer / EnvClient runtime.
 #
 # Placement (1 node, 8xB300):
 #   - actor (4x B300 FSDP2 + StreamedAdamW + Chunked FP32 LM Head): GPUs 0-3
 #   - rollout (1x SGLang 0.5.22 TP2 + 3-step frozen NEXTN MTP): GPUs 4-5
-#   - robodojo sim (8 x Cohort-8 = 64 envs, 4 cohorts/GPU + CUDA MPS): GPUs 6-7
-#   - LIBERO subprocess pool runs on CPU/OSMesa (or EGL on rollout GPUs 4-5)
+#   - envs.libero: EnvServer(libero_vlm, num_slots=160) on rollout node (CPU/OSMesa or EGL)
+#   - envs.robodojo: EnvServer(robodojo_vlm) hosting 8 x Cohort-8 = 64 Isaac Sim
+#     envs across GPUs 6-7 (4 cohorts/GPU + CUDA MPS)
 #
-# Prerequisites:
-#   - Install `rlinf-robodojo-runtime` from `RLinf/RoboDojo@dev/cohort-runtime`
-#     into your active venv or point `tools.embodied_env.robodojo.python_interpreter_path`
-#     to the RoboDojo Isaac Sim Python interpreter.
-#   - Export `ROBODOJO_ASSETS_ROOT` (directory containing `Assets/`) and
-#     `ROBODOJO_SOURCE_ROOT` (if using a source checkout) or set them below.
+# Isolated venv / resident server options:
+#   - Set `envs.<name>.python_interpreter_path` (or `envs.<name>.sandbox`) to run
+#     an environment's EnvServer in its own virtual environment or container.
+#   - Or launch resident servers separately with `rlinf env serve` and point
+#     `envs.<name>.endpoint` at their HTTP URLs.
 #
 # Launch on 8xB300 from exported Stage 2 HF weights:
 #   CUDA_HOME=/usr/local/cuda NCCL_NVLS_ENABLE=0 MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa \
@@ -41,51 +40,67 @@ runner:
   logger:
     experiment_name: "libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu"
 
-data:
-  task_suite_name: libero_all
-  robodojo_tasks:
-    - put_bottles_into_dustbin
-    - organize_table
-  # Balance dataset so ~50% of sampled GRPO groups are RoboDojo and ~50% LIBERO.
-  robodojo_mix_ratio: 0.5
-  seeds_path: null
-  num_layouts_per_task: 50
-
 session_server:
   num_servers: 1
   payload_shards: 2
 
-tools:
-  embodied_env:
+envs:
+  libero:
+    env_type: libero_vlm
+    embodiment: libero
+    endpoint: null
+    node_ranks: null
+    num_slots: 160
+    mix_weight: 0.5
+    task_suite_name: libero_all
+    camera_height: 512
+    camera_width: 512
+    reset_gripper_open: True
+    num_steps_wait: 10
+    seed: 7
     enable_depth_tools: True
     overlay_coord_ruler: True
     enable_zoom_crop: False
-    max_concurrent_envs: 160
     egl_device_ids: [4, 5]
-    robodojo:
-      tasks: "${data.robodojo_tasks}"
-      node_ranks: null
-      gpu_ids: [6, 7]
-      cohorts_per_gpu: 4
-      cohort_size: 8
-      # Defaults to ROBODOJO_ASSETS_ROOT / ROBODOJO_SOURCE_ROOT / active Python when null.
-      assets_path: null
-      source_root: null
-      python_interpreter_path: null
-      use_mps: True
-      png_compress_level: 1
-      # Keep random=False for identical-initial-state GRPO across cohort slots.
-      eager_reset: False
-      eager_start: False
-      task_config:
-        env_cfg_type: "arx_x5"
-        headless: True
-        random: False
-        use_fabric: True
-        slim_physx: True
-        use_batched_ik: True
-        lazy_planner: True
-        max_episode_steps: 400
+    python_interpreter_path: null
+
+  robodojo:
+    env_type: robodojo_vlm
+    embodiment: robodojo
+    endpoint: null
+    node_ranks: null
+    # Lightweight async trajectory handles; GPU concurrency is gated at the
+    # GRPO cohort level inside RoboDojoGroupCohortPool.
+    num_slots: 256
+    mix_weight: 0.5
+    tasks:
+      - put_bottles_into_dustbin
+      - organize_table
+    seeds_path: null
+    num_layouts_per_task: 50
+    gpu_ids: [6, 7]
+    cohorts_per_gpu: 4
+    cohort_size: 8
+    # Defaults to ROBODOJO_ASSETS_ROOT / ROBODOJO_SOURCE_ROOT / active Python when null.
+    assets_path: null
+    source_root: null
+    python_interpreter_path: null
+    use_mps: True
+    png_compress_level: 1
+    enable_depth_tools: True
+    overlay_coord_ruler: True
+    enable_zoom_crop: False
+    # Keep random=False for identical-initial-state GRPO across cohort slots.
+    eager_reset: False
+    task_config:
+      env_cfg_type: "arx_x5"
+      headless: True
+      random: False
+      use_fabric: True
+      slim_physx: True
+      use_batched_ik: True
+      lazy_planner: True
+      max_episode_steps: 400
 
 rollout:
   tensor_parallel_size: 2

@@ -139,7 +139,7 @@ def _validate_step_command(cmd: dict[str, Any]) -> None:
 def _format_macro_result(
     item: dict[str, Any], image_data: Optional[list[str]]
 ) -> dict[str, Any]:
-    """Normalize one actor macro result into the EmbodiedEnvToolWorker contract."""
+    """Normalize one actor macro result into the RoboDojoCohortVlmEnv obs/info contract."""
     out: dict[str, Any] = {
         "state": item.get("state"),
         "image_data": image_data,
@@ -553,7 +553,9 @@ class _GroupCohortSession:
                 self._acquire_task.cancel()
             self.open_event.set()
         if should_flush:
-            await self._flush_step_batch()
+            flush_task = asyncio.create_task(self._flush_step_batch())
+            self.pool._bg_tasks.add(flush_task)
+            flush_task.add_done_callback(self.pool._bg_tasks.discard)
         if release_cohort:
             await self.pool._release_group(self)
 

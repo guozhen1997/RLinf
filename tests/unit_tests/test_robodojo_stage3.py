@@ -28,7 +28,10 @@ import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
-from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+from rlinf.agents.embodied.env_client import (
+    EmbodiedEnvRouter,
+    resolve_embodied_envs_cfg,
+)
 from rlinf.agents.embodied.protocol import (
     LIBERO_CAMERAS,
     ROBODOJO_CAMERAS,
@@ -37,23 +40,24 @@ from rlinf.agents.embodied.protocol import (
     parse_command,
     system_prompt,
 )
-from rlinf.agents.embodied.robodojo_cohort_pool import (
-    MPSDaemonManager,
-    RoboDojoGroupCohortPool,
-    _resolve_gpu_device,
-)
 from rlinf.agents.embodied.task_dataset import (
     EmbodiedTaskDataset,
     build_robodojo_task_specs,
 )
 from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
-from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
+from rlinf.envs import Env, EnvRegistry, EnvServer
+from rlinf.envs.sim.robodojo.cohort_pool import (
+    MPSDaemonManager,
+    RoboDojoGroupCohortPool,
+    _resolve_gpu_device,
+)
 from rlinf.envs.sim.robodojo.robodojo_process import (
     RoboDojoCohortProcess,
     build_robodojo_runtime_env_vars,
     build_robodojo_task_config,
     create_curobo_configs,
 )
+from rlinf.envs.sim.robodojo.vlm_env import RoboDojoCohortVlmEnv
 from rlinf.envs.sim.robodojo.vlm_tools import (
     ORIGIN_CM,
     WORLD_TO_ROBOT,
@@ -866,10 +870,20 @@ def test_mps_manager_rollback_and_cuda_visible_devices_mask(
     assert not mgr_dir.exists()
 
 
-def test_mixed_dataset_tool_worker_no_semaphore_deadlock_and_agent_loop(
+def test_multi_env_dataset_real_env_server_router_and_agent_loop(
     tmp_path: Path, monkeypatch
 ):
-    # 1. Dataset: RoboDojo with seeds_path + Mixed LIBERO + RoboDojo ratio balancing
+    # 1. Verify EnvRegistry exposes built-in VLM session envs cleanly
+    assert (
+        EnvRegistry.get("libero_vlm").loader
+        == "rlinf.envs.sim.libero.vlm_env:LiberoVlmEnv"
+    )
+    assert (
+        EnvRegistry.get("robodojo_vlm").loader
+        == "rlinf.envs.sim.robodojo.vlm_env:RoboDojoCohortVlmEnv"
+    )
+
+    # 2. Multi-env dataset (3 heterogeneous envs with mix_weight) + seeds_path
     seeds_file = tmp_path / "seeds.json"
     seeds_file.write_text(
         json.dumps(
@@ -887,9 +901,9 @@ def test_mixed_dataset_tool_worker_no_semaphore_deadlock_and_agent_loop(
     assert [s["layout_id"] for s in rd_specs[:3]] == [2, 5, 9]
     assert [s["layout_id"] for s in rd_specs[3:]] == [1, 3]
 
-    # Mock build_libero_task_specs so mixed dataset test needs no MuJoCo/LIBERO install
     fake_libero = [
         {
+            "env_name": "libero",
             "embodiment": "libero",
             "task_suite_name": "libero_all",
             "source_suite": "libero_goal",
@@ -902,37 +916,69 @@ def test_mixed_dataset_tool_worker_no_semaphore_deadlock_and_agent_loop(
     ]
     monkeypatch.setattr(
         "rlinf.agents.embodied.task_dataset.build_libero_task_specs",
-        lambda *a, **kw: list(fake_libero),
+        lambda *a, **kw: [dict(s) for s in fake_libero],
     )
-    mixed_ds = EmbodiedTaskDataset(
-        task_suite_name="libero_all",
-        embodiment="mixed",
-        robodojo_tasks=["put_bottles_into_dustbin", "organize_table"],
-        robodojo_mix_ratio=0.5,
-        seeds_path=str(seeds_file),
+    multi_cfg = OmegaConf.create(
+        {
+            "envs": {
+                "libero": {
+                    "env_type": "libero_vlm",
+                    "embodiment": "libero",
+                    "task_suite_name": "libero_all",
+                    "mix_weight": 0.5,
+                    "num_slots": 8,
+                },
+                "robodojo": {
+                    "env_type": "robodojo_vlm",
+                    "embodiment": "robodojo",
+                    "tasks": ["put_bottles_into_dustbin", "organize_table"],
+                    "seeds_path": str(seeds_file),
+                    "mix_weight": 0.25,
+                    "num_slots": 16,
+                },
+                "custom_sim": {
+                    "env_type": "custom_vlm",
+                    "embodiment": "custom",
+                    "tasks": ["custom_a", "custom_b"],
+                    "num_layouts_per_task": 2,
+                    "mix_weight": 0.25,
+                    "num_slots": 4,
+                },
+            }
+        }
     )
-    assert len(mixed_ds) == 20
-    embs = [mixed_ds[i].meta["embodiment"] for i in range(len(mixed_ds))]
-    assert embs.count("libero") == 10 and embs.count("robodojo") == 10
-    # Deterministic interleaving ensures both embodiments appear in first 4 items
-    assert "libero" in embs[:4] and "robodojo" in embs[:4]
-    assert mixed_ds.robodojo_task_layouts == {
+    resolved_multi = resolve_embodied_envs_cfg(multi_cfg)
+    assert set(resolved_multi) == {"libero", "robodojo", "custom_sim"}
+    ds = EmbodiedTaskDataset(envs_cfg=resolved_multi)
+    names = [ds[i].meta["env_name"] for i in range(len(ds))]
+    assert names.count("libero") == 10
+    assert names.count("robodojo") == 5
+    assert names.count("custom_sim") == 5
+    assert set(names[:4]) == {"libero", "robodojo", "custom_sim"}
+    assert ds.robodojo_task_layouts == {
         "put_bottles_into_dustbin": [2, 5, 9],
         "organize_table": [1, 3],
     }
 
-    # 2. EmbodiedEnvToolWorker: NO semaphore x barrier deadlock even when
-    #    max_concurrent_envs < group_size!
+    # 3. End-to-end REAL PR #2107 EnvServer (LIBERO-like + RoboDojoCohortVlmEnv)
+    #    driven concurrently through EmbodiedEnvRouter + EmbodiedVLMAgentLoopWorker!
     img = np.zeros((32, 32, 3), dtype=np.uint8)
-    state0 = _sample_robodojo_state()
+    rd_state0 = _sample_robodojo_state()
+    lib_state0 = {
+        "arm": {"x": 30.0, "y": 0.0, "z": 20.0, "roll": 3.14, "pitch": 0.0, "yaw": 0.0},
+        "gripper": {"width": 8.0},
+    }
 
-    class TinyActor:
+    class TinyCohortActor:
+        def __init__(self, *, unstable_step: bool = False):
+            self.unstable_step = unstable_step
+
         def reset_macro(self, seeds):
             return [
                 {
-                    "state": state0,
+                    "state": rd_state0,
                     "images": [img, img, img],
-                    "instruction": "put bottles",
+                    "instruction": "put bottles into dustbin",
                     "done": False,
                     "reward": 0.0,
                     "success": False,
@@ -945,122 +991,288 @@ def test_mixed_dataset_tool_worker_no_semaphore_deadlock_and_agent_loop(
             ]
 
         def step_macro(self, actions):
+            if self.unstable_step:
+                return [
+                    {
+                        "state": None,
+                        "images": None,
+                        "instruction": "put bottles into dustbin",
+                        "done": True,
+                        "reward": 0.0,
+                        "success": False,
+                        "outcome": "done",
+                        "native_steps": 1,
+                        "env_end_reason": "unstable",
+                    }
+                    for _ in actions
+                ]
             return [
                 {
-                    "state": state0,
+                    "state": rd_state0,
                     "images": None,
-                    "instruction": "put bottles",
+                    "instruction": "put bottles into dustbin",
                     "done": True,
                     "reward": 1.0,
                     "success": True,
                     "outcome": "done",
                     "native_steps": 3,
                     "env_end_reason": None,
+                    "feedback": {
+                        "outcome": "done",
+                        "actual_delta_cm": {
+                            "left": {"dx": 5.0, "dy": 0.0, "dz": 0.0},
+                            "right": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                        },
+                        "gripper_status": {"left": "open", "right": "open"},
+                        "budget_left_pct": 99,
+                    },
                 }
                 for _ in actions
             ]
 
         def query_slot(self, slot, req):
-            del slot
             return {
-                "payload": {"tool_result": req["tool"], "points": []},
+                "payload": {"tool_result": req["tool"], "slot": slot, "points": []},
                 "image_data": None,
             }
 
         def close(self, clear_cache=False):
             del clear_cache
 
-    async def _run_worker_and_loop():
-        worker = EmbodiedEnvToolWorker.__new__(EmbodiedEnvToolWorker)
-        worker.cfg = OmegaConf.create(
-            {
-                "algorithm": {"group_size": 4},
-                "data": {"task_suite_name": "put_bottles_into_dustbin"},
-                "tools": {"embodied_env": {"max_concurrent_envs": 2}},
+    class StubLiberoEnv(Env):
+        STATIC_SPEC = {
+            "embodiment": "libero",
+            "group_pinned": False,
+            "cameras": list(LIBERO_CAMERAS),
+        }
+
+        def __init__(self) -> None:
+            self.release_calls = 0
+
+        def spec(self) -> dict[str, Any]:
+            return dict(self.STATIC_SPEC)
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return (
+                {
+                    "state": lib_state0,
+                    "image_data": ["b64_a", "b64_w"],
+                    "instruction": "pick bowl",
+                    "cameras": list(LIBERO_CAMERAS),
+                    "budget_left_pct": 100,
+                    "done": False,
+                },
+                {"embodiment": "libero"},
+            )
+
+        def query(self, request: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "payload": {"tool_result": request["tool"], "points": []},
+                "image_data": None,
             }
-        )
-        worker._rank = 0
-        worker._backend_factory = None
-        worker._robodojo_cfg = None
-        worker._robodojo_pool = RoboDojoGroupCohortPool(
+
+        def step(self, action: Any):
+            del action
+            return (
+                {
+                    "state": lib_state0,
+                    "image_data": None,
+                    "feedback": {"outcome": "reached", "budget_left_pct": 95},
+                    "budget_left_pct": 95,
+                    "cameras": list(LIBERO_CAMERAS),
+                },
+                1.0,
+                True,
+                False,
+                {
+                    "done": True,
+                    "success": True,
+                    "outcome": "reached",
+                    "native_steps": 4,
+                },
+            )
+
+        def on_release(self) -> None:
+            self.release_calls += 1
+
+    async def _run_e2e_servers():
+        shared_pool = RoboDojoGroupCohortPool(
             tasks=["put_bottles_into_dustbin"],
             gpu_ids=[0],
             cohorts_per_gpu=1,
             cohort_size=4,
-            actor_factory=lambda *a: TinyActor(),
+            actor_factory=lambda *a: TinyCohortActor(unstable_step=False),
         )
-        await worker._robodojo_pool.start()
-        worker._robodojo_pool_lock = asyncio.Lock()
-        worker._robodojo_sessions = set()
-        worker._sessions = {}
-        worker._cancelled_sessions = set()
-        worker._max_concurrent_envs = 2
-        worker._semaphore = asyncio.Semaphore(2)  # < group_size=4!
-        worker._worker_route_key = "worker-0"
-        worker.log_error = lambda msg: None
-        worker.log_warning = lambda msg: None
+        await shared_pool.start()
 
-        async def _drive_rd(slot: int):
-            sid = f"rd_{slot}"
-            # Simulate _process_session_starts having acquired a permit before dispatch:
-            # _handle_session_start must release it immediately so all 4 trajectories open!
-            await worker._semaphore.acquire()
-            r0 = await worker.handle_request(
-                ToolChannelRequest(
-                    session_id=sid,
-                    request_type="session_start",
-                    tool_args={
+        class BoundRoboDojoEnv(RoboDojoCohortVlmEnv):
+            def __init__(self) -> None:
+                super().__init__(pool=shared_pool)
+
+        # Launch TWO real HTTP EnvServers:
+        # - libero_srv with only 2 slots (exercises HTTP 409 backoff retry across 4 trajectories!)
+        # - rd_srv with 8 lightweight slots sharing Cohort-4 pool
+        async with (
+            EnvServer(StubLiberoEnv, num_slots=2) as lib_srv,
+            EnvServer(BoundRoboDojoEnv, num_slots=8) as rd_srv,
+        ):
+            router = EmbodiedEnvRouter(
+                {"libero": lib_srv.url, "robodojo": rd_srv.url},
+                slot_retry_interval_s=0.02,
+            )
+
+            # Verify /health auto-discovery distinguishes group_pinned vs load-balanced
+            lib_info = await router._discover("libero")
+            rd_info = await router._discover("robodojo")
+            assert lib_info.group_pinned is False and lib_info.embodiment == "libero"
+            assert rd_info.group_pinned is True and rd_info.embodiment == "robodojo"
+
+            # Drive 4 RoboDojo trajectories (1 full GRPO Cohort-4 group) AND 4 LIBERO
+            # trajectories (contending on 2 LIBERO slots via 409 retry) simultaneously!
+            async def _run_rd_slot(slot: int):
+                ep = await router.open_episode(
+                    "robodojo",
+                    {
+                        "env_name": "robodojo",
                         "embodiment": "robodojo",
                         "task_name": "put_bottles_into_dustbin",
-                        "group_id": 11,
-                        "group_size": 4,
                         "layout_id": 0,
                     },
-                ),
-                slot_acquired=True,
-            )
-            assert r0.success and r0.result["worker_route_key"] == "worker-0"
-            rq = await worker.handle_request(
-                ToolChannelRequest(
-                    session_id=sid,
-                    request_type="execute",
-                    tool_name="embodied_env",
-                    tool_args={
-                        "query": {
+                    group_id=11,
+                    group_size=4,
+                )
+                try:
+                    q_res = await ep.query(
+                        {
                             "tool": "pixel_to_3d",
                             "points": [{"camera": "head", "u": 500, "v": 500}],
                         }
+                    )
+                    assert q_res["payload"]["tool_result"] == "pixel_to_3d"
+                    step_res = await ep.step(
+                        {"tool": "move_to", "arm": "left", "x": 30.0}
+                    )
+                    assert step_res["done"] is True and step_res["reward"] == 1.0
+                finally:
+                    await ep.close()
+
+            async def _run_lib_slot(idx: int):
+                ep = await router.open_episode(
+                    "libero",
+                    {"env_name": "libero", "embodiment": "libero", "task_id": idx},
+                    group_id=22,
+                    group_size=4,
+                )
+                try:
+                    q_res = await ep.query(
+                        {
+                            "tool": "pixel_to_3d",
+                            "points": [{"camera": "agentview", "u": 500, "v": 500}],
+                        }
+                    )
+                    assert q_res["payload"]["tool_result"] == "pixel_to_3d"
+                    await asyncio.sleep(0.03)
+                    step_res = await ep.step({"tool": "move_to", "x": 35.0})
+                    assert step_res["done"] is True and step_res["reward"] == 1.0
+                finally:
+                    await ep.close()
+
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(_run_rd_slot(i) for i in range(4)),
+                    *(_run_lib_slot(i) for i in range(4)),
+                ),
+                timeout=10.0,
+            )
+            assert shared_pool.get_stats()["completed_groups"] == 1
+            assert shared_pool.get_stats()["completed_queries"] == 4
+
+            # Verify cancel_group immediately aborts & wakes waiting RoboDojo sibling!
+            waiting_ep = asyncio.create_task(
+                router.open_episode(
+                    "robodojo",
+                    {
+                        "env_name": "robodojo",
+                        "embodiment": "robodojo",
+                        "task_name": "put_bottles_into_dustbin",
+                        "layout_id": 0,
+                    },
+                    group_id=33,
+                    group_size=4,
+                )
+            )
+            await asyncio.sleep(0.05)
+            cancelled = await router.cancel_group("robodojo", 33)
+            assert cancelled == 1
+            with pytest.raises(Exception):
+                await asyncio.wait_for(waiting_ep, timeout=3.0)
+
+        shared_pool.stop()
+
+        # 4. Multi-shard group-pinned URL selection + unstable GroupDiscarded in AgentLoop
+        chosen_urls: list[str] = []
+
+        class _MultiShardProbeClient:
+            def __init__(self, url: str):
+                self._url = url
+
+            async def health(self):
+                return {
+                    "status": "ok",
+                    "slots": [
+                        {"url": "http://sim-node-0:9000", "slot_id": 0},
+                        {"url": "http://sim-node-1:9000", "slot_id": 0},
+                    ],
+                    "meta": {"spec": {"group_pinned": True, "embodiment": "robodojo"}},
+                }
+
+            async def reset(self, *, options=None, group_id=None):
+                del options, group_id
+                chosen_urls.append(self._url)
+                return (
+                    {
+                        "state": rd_state0,
+                        "image_data": ["b64_h", "b64_lw", "b64_rw"],
+                        "instruction": "put bottles into dustbin",
+                        "done": False,
+                        "budget_left_pct": 100,
+                        "cameras": list(ROBODOJO_CAMERAS),
+                    },
+                    {"embodiment": "robodojo"},
+                )
+
+            async def step(self, action):
+                del action
+                return (
+                    {"state": None, "image_data": None},
+                    0.0,
+                    False,
+                    True,
+                    {
+                        "done": True,
+                        "success": False,
+                        "outcome": "done",
+                        "native_steps": 1,
+                        "env_end_reason": "unstable",
                     },
                 )
-            )
-            assert rq.success and rq.result["payload"]["tool_result"] == "pixel_to_3d"
-            r1 = await worker.handle_request(
-                ToolChannelRequest(
-                    session_id=sid,
-                    request_type="execute",
-                    tool_name="embodied_env",
-                    tool_args={"action": {"tool": "move_to", "arm": "left", "x": 30.0}},
-                )
-            )
-            assert r1.success and r1.result["done"] is True
-            r2 = await worker.handle_request(
-                ToolChannelRequest(session_id=sid, request_type="session_end")
-            )
-            assert r2.success
 
-        await asyncio.wait_for(
-            asyncio.gather(*(_drive_rd(i) for i in range(4))), timeout=3.0
-        )
-        # Semaphore count must remain completely intact (no leak, no over-release)!
-        assert worker._semaphore._value == 2
-        worker._robodojo_pool.stop()
+            async def release(self):
+                pass
 
-        # 3. EmbodiedVLMAgentLoopWorker: group-pinned routing + unstable GroupDiscarded
+            async def close(self):
+                pass
+
         agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
         agent._embodiment = "mixed"
         agent._cameras = LIBERO_CAMERAS
         agent._group_size = 8
-        agent._robodojo_worker_ranks = [1, 2]
+        agent._env_router = EmbodiedEnvRouter(
+            {"robodojo": "http://head:9000"},
+            client_factory=lambda url, timeout: _MultiShardProbeClient(url),
+        )
+        agent._env_tool_options = {}
         agent._enable_depth_tools = True
         agent._enable_zoom_crop = False
         agent._overlay_coord_ruler = True
@@ -1106,63 +1318,22 @@ def test_mixed_dataset_tool_worker_no_semaphore_deadlock_and_agent_loop(
 
         agent.session_proxy = DummySessionProxy()
 
-        captured_calls: list[tuple[str, Any, Any]] = []
-
-        async def fake_call_env_tool(
-            env_session_id, request_type, tool_args=None, *, route_key=None
-        ):
-            del env_session_id
-            captured_calls.append((request_type, tool_args, route_key))
-            if request_type == "session_start":
-                return ToolChannelResponse(
-                    success=True,
-                    result={
-                        "state": state0,
-                        "image_data": ["b64_h", "b64_lw", "b64_rw"],
-                        "instruction": "put bottles into dustbin",
-                        "done": False,
-                        "budget_left_pct": 100,
-                        "cameras": list(ROBODOJO_CAMERAS),
-                        "worker_route_key": route_key,
-                    },
-                )
-            if request_type == "execute":
-                return ToolChannelResponse(
-                    success=True,
-                    result={
-                        "state": None,
-                        "image_data": None,
-                        "done": True,
-                        "reward": 0.0,
-                        "success": False,
-                        "outcome": "done",
-                        "native_steps": 1,
-                        "env_end_reason": "unstable",
-                    },
-                )
-            return ToolChannelResponse(success=True, result={"closed": True})
-
-        agent._call_env_tool = fake_call_env_tool
         binding = SessionBinding(group_id=5, traj_index=0, session_id="sess_5_0")
         rd_answer = json.dumps(
             {
+                "env_name": "robodojo",
                 "embodiment": "robodojo",
                 "task_name": "put_bottles_into_dustbin",
                 "layout_id": 0,
             }
         )
-        with pytest.raises(GroupDiscarded, match="robodojo_env_unstable"):
+        with pytest.raises(GroupDiscarded, match="env_unstable"):
             await agent.run_session_trajectory(binding, [0], rd_answer)
 
-        # Verify group_id=5 pinned to _robodojo_worker_ranks[5 % 2] == 2 -> "worker-2"
-        assert captured_calls[0][0] == "session_start"
-        assert captured_calls[0][1]["group_id"] == 5
-        assert captured_calls[0][1]["group_size"] == 8
-        assert captured_calls[0][2] == "worker-2"
-        assert captured_calls[-1][0] == "session_end"
-        assert captured_calls[-1][2] == "worker-2"
+        # Verify group_id=5 pinned to shard_urls[5 % 2] == "http://sim-node-1:9000"
+        assert chosen_urls == ["http://sim-node-1:9000"]
 
-    asyncio.run(_run_worker_and_loop())
+    asyncio.run(_run_e2e_servers())
 
 
 def test_stage3_hydra_configs_compose():
@@ -1176,12 +1347,21 @@ def test_stage3_hydra_configs_compose():
     ):
         with hydra.initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
             cfg = hydra.compose(config_name=name)
-        assert cfg.rollout.model.embodiment == "mixed"
-        assert cfg.actor.model.embodiment == "mixed"
-        assert cfg.data.task_suite_name == "libero_all"
-        assert list(cfg.tools.embodied_env.robodojo.tasks) == list(
-            cfg.data.robodojo_tasks
+        envs_cfg = resolve_embodied_envs_cfg(cfg)
+        assert set(envs_cfg) == {"libero", "robodojo"}
+        assert envs_cfg["libero"]["env_type"] == "libero_vlm"
+        assert envs_cfg["robodojo"]["env_type"] == "robodojo_vlm"
+        assert envs_cfg["libero"]["mix_weight"] == 0.5
+        assert envs_cfg["robodojo"]["mix_weight"] == 0.5
+        assert envs_cfg["robodojo"]["env_cfg"]["task_config"]["random"] is False
+        assert envs_cfg["robodojo"]["env_cfg"]["task_config"]["use_batched_ik"] is True
+
+    # Backward compatibility: legacy Stage 1 config synthesizes libero_vlm cleanly
+    with hydra.initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
+        stage1_cfg = hydra.compose(
+            config_name="libero_gso_grpo_qwen3_8_sglang_b300_8gpu"
         )
-        assert cfg.tools.embodied_env.enable_depth_tools is True
-        assert cfg.tools.embodied_env.robodojo.task_config.random is False
-        assert cfg.tools.embodied_env.robodojo.task_config.use_batched_ik is True
+    stage1_envs = resolve_embodied_envs_cfg(stage1_cfg)
+    assert list(stage1_envs) == ["libero"]
+    assert stage1_envs["libero"]["env_type"] == "libero_vlm"
+    assert stage1_envs["libero"]["num_slots"] == 320

@@ -129,7 +129,7 @@ class _EnvInspector:
     """Stateless helpers for env MRO inspection, wrapping, device normalization, and serialization."""
 
     EXCLUDED_RPC_METHODS: ClassVar[frozenset[str]] = (
-        RESERVED_CLIENT_NAMES | _GYM_WRAPPER_INTROSPECTION_METHODS
+        RESERVED_CLIENT_NAMES | _GYM_WRAPPER_INTROSPECTION_METHODS | {"on_release"}
     )
 
     @staticmethod
@@ -361,9 +361,20 @@ class _EnvInspector:
         )
 
         if not is_vector_mode:
-            if sandbox is not None and (has_var_kw or "sandbox" in params):
-                return factory(sandbox=sandbox)
-            return factory()
+            session_args: dict[str, Any] = {
+                "cfg": env_cfg,
+                "worker_info": worker_info,
+                "sandbox": sandbox,
+            }
+            kwargs: dict[str, Any] = {}
+            for key, val in session_args.items():
+                if val is None:
+                    continue
+                if key in params:
+                    kwargs[key] = val
+                elif has_var_kw and key == "sandbox":
+                    kwargs[key] = val
+            return factory(**kwargs)
 
         vector_args: dict[str, Any] = {
             "cfg": env_cfg,
@@ -1339,6 +1350,14 @@ class EnvServer:
             was_forked = slot.is_forked
             slot.is_forked = False
             released += 1
+            if slot.env is not None:
+                release_fn = _EnvInspector.resolve_method(slot.env, "on_release")
+                if callable(release_fn):
+                    with contextlib.suppress(Exception):
+                        if inspect.iscoroutinefunction(release_fn):
+                            await release_fn()
+                        else:
+                            await slot.run_sync(release_fn)
             if slot.env is not None and _EnvInspector.is_physical(slot.env):
                 hold_fn = _EnvInspector.resolve_method(slot.env, "hold")
                 if callable(hold_fn):
@@ -1349,7 +1368,10 @@ class EnvServer:
                     close_fn = _EnvInspector.resolve_method(slot.env, "close")
                     if callable(close_fn):
                         with contextlib.suppress(Exception):
-                            await slot.run_sync(close_fn)
+                            if inspect.iscoroutinefunction(close_fn):
+                                await close_fn()
+                            else:
+                                await slot.run_sync(close_fn)
                     slot.env = None
             if slot.sandbox is not None:
                 sb = slot.sandbox
@@ -2574,6 +2596,9 @@ class EnvServer:
                     self._allowed_methods.update(
                         _EnvInspector.collect_class_methods(factory)
                     )
+                    static_spec = getattr(factory, "STATIC_SPEC", None)
+                    if isinstance(static_spec, Mapping):
+                        self._meta["spec"] = dict(static_spec)
                 if self._warm_size > 0:
                     await self._fill_warm_pool(self._warm_size)
 
@@ -2632,7 +2657,10 @@ class EnvServer:
                 close_fn = _EnvInspector.resolve_method(slot.env, "close")
                 if callable(close_fn):
                     with contextlib.suppress(Exception):
-                        await slot.run_sync(close_fn)
+                        if inspect.iscoroutinefunction(close_fn):
+                            await close_fn()
+                        else:
+                            await slot.run_sync(close_fn)
                 slot.env = None
             if slot.sandbox is not None:
                 with contextlib.suppress(Exception):
