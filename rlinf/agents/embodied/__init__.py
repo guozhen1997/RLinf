@@ -15,6 +15,10 @@
 """Embodied VLM-as-Policy agent components built on SessionServer & AgentLoop."""
 
 from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+from rlinf.agents.embodied.robodojo_cohort_pool import (
+    MPSDaemonManager,
+    RoboDojoGroupCohortPool,
+)
 from rlinf.agents.embodied.task_dataset import EmbodiedTaskDataset, EmbodiedTaskItem
 from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
 
@@ -23,4 +27,6 @@ __all__ = [
     "EmbodiedTaskDataset",
     "EmbodiedTaskItem",
     "EmbodiedVLMAgentLoopWorker",
+    "MPSDaemonManager",
+    "RoboDojoGroupCohortPool",
 ]

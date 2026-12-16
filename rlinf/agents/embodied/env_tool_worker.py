@@ -712,6 +712,18 @@ class EmbodiedEnvToolWorker(ToolWorker):
             else []
         )
         self._backend_factory = backend_factory
+        self._robodojo_cfg = embodied_cfg.get("robodojo", None)
+        self._robodojo_pool: Any = None
+        self._robodojo_pool_lock: Optional[asyncio.Lock] = None
+        self._robodojo_sessions: set[str] = set()
+        raw_libero_ranks = embodied_cfg.get("_libero_worker_ranks", None)
+        self._libero_worker_ranks: Optional[set[int]] = (
+            {int(r) for r in raw_libero_ranks} if raw_libero_ranks is not None else None
+        )
+        raw_rd_ranks = embodied_cfg.get("_robodojo_worker_ranks", None)
+        self._robodojo_worker_ranks: Optional[set[int]] = (
+            {int(r) for r in raw_rd_ranks} if raw_rd_ranks is not None else None
+        )
 
         self._sessions: dict[str, _ActiveEnvSession] = {}
         self._cancelled_sessions: set[str] = set()
@@ -771,8 +783,96 @@ class EmbodiedEnvToolWorker(ToolWorker):
         self.input_channel = input_channel
         self.output_channel = output_channel
 
+    def _supports_libero(self) -> bool:
+        if self._libero_worker_ranks is not None:
+            return self._rank in self._libero_worker_ranks
+        return True
+
+    def _supports_robodojo(self) -> bool:
+        if self._robodojo_worker_ranks is not None:
+            return self._rank in self._robodojo_worker_ranks
+        return True
+
+    def _resolve_robodojo_tasks(self, rd_cfg: dict[str, Any]) -> list[str]:
+        raw_tasks = rd_cfg.get("tasks")
+        if raw_tasks is None:
+            data_cfg = (
+                self.cfg.get("data", {}) if self.cfg.get("data") is not None else {}
+            )
+            raw_tasks = data_cfg.get("robodojo_tasks") or data_cfg.get(
+                "task_suite_name"
+            )
+        if raw_tasks is None:
+            raise ValueError(
+                "RoboDojo backend requires tools.embodied_env.robodojo.tasks, "
+                "data.robodojo_tasks, or data.task_suite_name."
+            )
+        if isinstance(raw_tasks, str):
+            return [t.strip() for t in raw_tasks.split(",") if t.strip()]
+        return [str(t).strip() for t in raw_tasks if str(t).strip()]
+
+    async def _ensure_robodojo_pool(self) -> Any:
+        if self._robodojo_pool is not None:
+            return self._robodojo_pool
+        if self._robodojo_pool_lock is None:
+            self._robodojo_pool_lock = asyncio.Lock()
+        async with self._robodojo_pool_lock:
+            if self._robodojo_pool is not None:
+                return self._robodojo_pool
+            from rlinf.agents.embodied.robodojo_cohort_pool import (
+                RoboDojoGroupCohortPool,
+            )
+            from rlinf.agents.embodied.task_dataset import load_robodojo_seed_map
+
+            rd_raw = self._robodojo_cfg
+            rd_cfg: dict[str, Any] = (
+                OmegaConf.to_container(rd_raw, resolve=True)
+                if isinstance(rd_raw, DictConfig)
+                else dict(rd_raw or {})
+            )
+            tasks = self._resolve_robodojo_tasks(rd_cfg)
+            gpu_ids = [int(g) for g in rd_cfg.get("gpu_ids", [0])]
+            algo_cfg = (
+                self.cfg.get("algorithm", {})
+                if self.cfg.get("algorithm") is not None
+                else {}
+            )
+            data_cfg = (
+                self.cfg.get("data", {}) if self.cfg.get("data") is not None else {}
+            )
+            default_cohort_size = int(algo_cfg.get("group_size", 8))
+            cohort_size = int(rd_cfg.get("cohort_size", default_cohort_size))
+            cohorts_per_gpu = int(rd_cfg.get("cohorts_per_gpu", 4))
+            num_layouts_per_task = int(data_cfg.get("num_layouts_per_task", 50))
+            seeds_path = data_cfg.get("seeds_path", None)
+            task_layouts = load_robodojo_seed_map(seeds_path)
+            base_save_dir = str(rd_cfg.get("save_dir", "/tmp/rlinf_robodojo_cohorts"))
+            rank_save_dir = os.path.join(base_save_dir, f"rank_{self._rank}")
+
+            pool = RoboDojoGroupCohortPool(
+                tasks=tasks,
+                gpu_ids=gpu_ids,
+                cohorts_per_gpu=cohorts_per_gpu,
+                cohort_size=cohort_size,
+                assets_path=rd_cfg.get("assets_path"),
+                source_root=rd_cfg.get("source_root"),
+                save_dir=rank_save_dir,
+                task_config=dict(rd_cfg.get("task_config") or {}),
+                python_interpreter_path=rd_cfg.get("python_interpreter_path"),
+                use_mps=bool(rd_cfg.get("use_mps", False)),
+                png_compress_level=int(rd_cfg.get("png_compress_level", 1)),
+                eager_reset=bool(rd_cfg.get("eager_reset", False)),
+                enable_depth_tools=self._enable_depth_tools,
+                overlay_coord_ruler=self._overlay_coord_ruler,
+                num_layouts_per_task=num_layouts_per_task,
+                task_layouts=task_layouts,
+            )
+            await pool.start()
+            self._robodojo_pool = pool
+            return pool
+
     def start_server(self) -> None:
-        if self._backend_factory is None:
+        if self._backend_factory is None and self._supports_libero():
             try:
                 from rlinf.envs.sim.libero.libero_env import _init_libero
 
@@ -781,15 +881,27 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 pass
         loop = asyncio.get_running_loop()
         self._worker_route_key = f"worker-{self._rank}"
+        self._robodojo_pool_lock = asyncio.Lock()
         self._semaphore = asyncio.Semaphore(self._max_concurrent_envs)
         self._executor = ThreadPoolExecutor(
             max_workers=self._max_concurrent_envs,
             thread_name_prefix="embodied-env",
         )
         self._request_processor_tasks = [
-            loop.create_task(self._process_session_starts()),
             loop.create_task(self._process_routed_requests()),
         ]
+        if self._supports_libero() or self._robodojo_worker_ranks is None:
+            self._request_processor_tasks.append(
+                loop.create_task(self._process_session_starts())
+            )
+        if (
+            self._robodojo_cfg is not None
+            and self._supports_robodojo()
+            and bool(self._robodojo_cfg.get("eager_start", False))
+        ):
+            warm_task = loop.create_task(self._ensure_robodojo_pool())
+            self._inflight_tasks.add(warm_task)
+            warm_task.add_done_callback(self._inflight_tasks.discard)
 
     def stop_server(self) -> None:
         for task in self._request_processor_tasks:
@@ -799,6 +911,13 @@ class EmbodiedEnvToolWorker(ToolWorker):
         for task in list(self._inflight_tasks):
             if not task.done():
                 task.cancel()
+        self._robodojo_sessions.clear()
+        if self._robodojo_pool is not None:
+            try:
+                self._robodojo_pool.stop()
+            except Exception:
+                pass
+            self._robodojo_pool = None
         for session_id in list(self._sessions):
             session = self._sessions.pop(session_id, None)
             if session is not None:
@@ -851,7 +970,68 @@ class EmbodiedEnvToolWorker(ToolWorker):
     async def _handle_session_start(
         self, request: ToolChannelRequest, *, slot_acquired: bool = False
     ) -> ToolChannelResponse:
-        if request.session_id in self._sessions:
+        spec = dict(request.tool_args or {})
+        embodiment = str(spec.get("embodiment", "libero")).strip().lower()
+
+        if embodiment == "robodojo" and self._backend_factory is None:
+            # RoboDojo concurrency is gated at the GRPO cohort level inside
+            # RoboDojoGroupCohortPool; never hold LIBERO trajectory semaphore
+            # permits across the intra-group open barrier (avoids deadlock).
+            if slot_acquired and self._semaphore is not None:
+                self._semaphore.release()
+            if (
+                request.session_id in self._robodojo_sessions
+                or request.session_id in self._sessions
+            ):
+                return ToolChannelResponse(
+                    success=False,
+                    result=f"session {request.session_id!r} already exists",
+                )
+            if request.session_id in self._cancelled_sessions:
+                self._cancelled_sessions.discard(request.session_id)
+                return ToolChannelResponse(
+                    success=False,
+                    result=f"session {request.session_id!r} cancelled before start completed",
+                )
+            self._robodojo_sessions.add(request.session_id)
+            pool: Any = None
+            try:
+                pool = await self._ensure_robodojo_pool()
+                initial_obs = await pool.open_session(request.session_id, spec)
+                if request.session_id in self._cancelled_sessions:
+                    self._cancelled_sessions.discard(request.session_id)
+                    self._robodojo_sessions.discard(request.session_id)
+                    try:
+                        await pool.close_session(request.session_id)
+                    except Exception:
+                        pass
+                    return ToolChannelResponse(
+                        success=False,
+                        result=f"session {request.session_id!r} cancelled before start completed",
+                    )
+                result = dict(initial_obs)
+                if self._worker_route_key is not None:
+                    result["worker_route_key"] = self._worker_route_key
+                return ToolChannelResponse(success=True, result=result)
+            except BaseException as exc:
+                self._robodojo_sessions.discard(request.session_id)
+                if pool is not None:
+                    try:
+                        await pool.close_session(request.session_id)
+                    except Exception:
+                        pass
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                self.log_error(
+                    f"EmbodiedEnvToolWorker RoboDojo session_start failed for "
+                    f"{request.session_id}: {exc!r}"
+                )
+                return ToolChannelResponse(success=False, result=str(exc))
+
+        if (
+            request.session_id in self._sessions
+            or request.session_id in self._robodojo_sessions
+        ):
             if slot_acquired and self._semaphore is not None:
                 self._semaphore.release()
             return ToolChannelResponse(
@@ -860,7 +1040,6 @@ class EmbodiedEnvToolWorker(ToolWorker):
             )
         if not slot_acquired and self._semaphore is not None:
             await self._semaphore.acquire()
-        spec = dict(request.tool_args or {})
         backend: Any = None
         try:
             backend = self._create_backend(spec)
@@ -882,7 +1061,7 @@ class EmbodiedEnvToolWorker(ToolWorker):
             if self._worker_route_key is not None:
                 result["worker_route_key"] = self._worker_route_key
             return ToolChannelResponse(success=True, result=result)
-        except Exception as exc:
+        except BaseException as exc:
             if backend is not None:
                 try:
                     await self._run_in_executor(backend.close)
@@ -890,6 +1069,8 @@ class EmbodiedEnvToolWorker(ToolWorker):
                     pass
             if self._semaphore is not None:
                 self._semaphore.release()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             self.log_error(
                 f"EmbodiedEnvToolWorker session_start failed for "
                 f"{request.session_id}: {exc!r}"
@@ -902,15 +1083,38 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 success=False,
                 result=f"unsupported tool_name: {request.tool_name!r}",
             )
+        tool_args = request.tool_args or {}
+        query_req = tool_args.get("query")
+        action = tool_args.get("action")
+        if request.session_id in self._robodojo_sessions:
+            if self._robodojo_pool is None:
+                return ToolChannelResponse(
+                    success=False,
+                    result=f"RoboDojo pool unavailable for session {request.session_id!r}",
+                )
+            try:
+                if query_req is not None:
+                    step_result = await self._robodojo_pool.query_session(
+                        request.session_id, query_req
+                    )
+                else:
+                    step_result = await self._robodojo_pool.step_session(
+                        request.session_id, action
+                    )
+                return ToolChannelResponse(success=True, result=step_result)
+            except Exception as exc:
+                self.log_error(
+                    f"EmbodiedEnvToolWorker RoboDojo execute failed for "
+                    f"{request.session_id}: {exc!r}"
+                )
+                return ToolChannelResponse(success=False, result=str(exc))
+
         session = self._sessions.get(request.session_id)
         if session is None:
             return ToolChannelResponse(
                 success=False,
                 result=f"unknown embodied_env session {request.session_id!r}",
             )
-        tool_args = request.tool_args or {}
-        query_req = tool_args.get("query")
-        action = tool_args.get("action")
         try:
             async with session.lock:
                 if query_req is not None:
@@ -932,6 +1136,19 @@ class EmbodiedEnvToolWorker(ToolWorker):
     async def _handle_session_end(
         self, request: ToolChannelRequest
     ) -> ToolChannelResponse:
+        if request.session_id in self._robodojo_sessions:
+            self._robodojo_sessions.discard(request.session_id)
+            self._cancelled_sessions.discard(request.session_id)
+            if self._robodojo_pool is not None:
+                try:
+                    await self._robodojo_pool.close_session(request.session_id)
+                except Exception as exc:
+                    self.log_warning(
+                        f"EmbodiedEnvToolWorker RoboDojo session_end failed for "
+                        f"{request.session_id}: {exc!r}"
+                    )
+            return ToolChannelResponse(success=True, result={"closed": True})
+
         session = self._sessions.pop(request.session_id, None)
         if session is None:
             # Record cancellation in case session_start is still opening in the

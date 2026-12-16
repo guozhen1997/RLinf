@@ -31,6 +31,7 @@ from rlinf.agents.embodied.protocol import (
     InvalidAction,
     build_tool_reply_content,
     build_user_content,
+    cameras_for_embodiment,
     chat_template_kwargs,
     parse_command,
     system_prompt,
@@ -100,7 +101,10 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     """
 
     # Class-level defaults preserve compatibility with tests using __new__.
+    _embodiment: str = "libero"
     _cameras: tuple[str, ...] = LIBERO_CAMERAS
+    _group_size: int = 1
+    _robodojo_worker_ranks: Optional[list[int]] = None
     _enable_depth_tools: bool = True
     _enable_zoom_crop: bool = False
     _overlay_coord_ruler: bool = True
@@ -123,7 +127,8 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         self._model_path = str(model_cfg.model_path)
         self._trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
         self._embodiment = str(model_cfg.get("embodiment", "libero")).lower()
-        self._cameras = LIBERO_CAMERAS
+        self._cameras = cameras_for_embodiment(self._embodiment)
+        self._group_size = int(cfg.algorithm.get("group_size", 1))
         self._reasoning_effort = str(
             model_cfg.get("reasoning_effort", DEFAULT_REASONING_EFFORT)
         )
@@ -169,6 +174,10 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         self._enable_depth_tools = bool(embodied_cfg.get("enable_depth_tools", True))
         self._enable_zoom_crop = bool(embodied_cfg.get("enable_zoom_crop", False))
         self._overlay_coord_ruler = bool(embodied_cfg.get("overlay_coord_ruler", True))
+        raw_rd_ranks = embodied_cfg.get("_robodojo_worker_ranks", None)
+        self._robodojo_worker_ranks: Optional[list[int]] = (
+            [int(r) for r in raw_rd_ranks] if raw_rd_ranks is not None else None
+        )
         self._max_query_turns_per_action = int(
             agentloop_cfg.get("max_query_turns_per_action", 3)
         )
@@ -257,6 +266,15 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         )
         return list(tokenizer.encode(delta_text, add_special_tokens=(turn_index == 0)))
 
+    def _robodojo_start_route_key(self, group_id: int) -> Optional[str]:
+        """Deterministically pin all trajectories of a RoboDojo group to one tool worker."""
+        if not self._robodojo_worker_ranks:
+            return None
+        rank = self._robodojo_worker_ranks[
+            int(group_id) % len(self._robodojo_worker_ranks)
+        ]
+        return f"worker-{rank}"
+
     def _render_turn_delta(
         self,
         *,
@@ -268,8 +286,14 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         feedback: Optional[dict[str, Any]] = None,
         budget_left_pct: Optional[int] = None,
         tool_reply_payload: Optional[dict[str, Any]] = None,
+        embodiment: Optional[str] = None,
+        cameras: Optional[tuple[str, ...]] = None,
     ) -> str:
         processor = self._processor_or_load()
+        eff_embodiment = (
+            self._embodiment if embodiment is None else str(embodiment).strip().lower()
+        )
+        eff_cameras = self._cameras if cameras is None else tuple(cameras)
         if tool_reply_payload is not None:
             user_content = build_tool_reply_content(tool_reply_payload, image_data)
         else:
@@ -277,7 +301,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             user_content = build_user_content(
                 state,
                 image_data,
-                self._cameras,
+                eff_cameras,
                 feedback=feedback,
                 budget_left_pct=budget_left_pct,
             )
@@ -286,6 +310,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             enable_depth_tools=self._enable_depth_tools,
             enable_zoom_crop=self._enable_zoom_crop,
             overlay_coord_ruler=self._overlay_coord_ruler,
+            embodiment=eff_embodiment,
         )
 
         user_msg = {"role": "user", "content": user_content}
@@ -321,11 +346,24 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             "EmbodiedVLMAgentLoopWorker requires an active session_proxy"
         )
         spec = json.loads(answer) if isinstance(answer, str) else dict(answer)
+        episode_embodiment = (
+            str(spec.get("embodiment", self._embodiment)).strip().lower()
+        )
+        episode_cameras = (
+            cameras_for_embodiment(episode_embodiment)
+            if "embodiment" in spec
+            else self._cameras
+        )
         env_session_id = f"{binding.session_id}-{uuid4().hex[:8]}"
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
 
         env_started = False
-        env_route_key: Optional[str] = None
+        start_route_key = (
+            self._robodojo_start_route_key(binding.group_id)
+            if episode_embodiment == "robodojo"
+            else None
+        )
+        env_route_key: Optional[str] = start_route_key
         inflight_start_task: Optional[asyncio.Task[ToolChannelResponse]] = None
         inflight_step_task: Optional[asyncio.Task[ToolChannelResponse]] = None
         kept_lens: dict[int, int] = {}
@@ -341,8 +379,22 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         format_errors = 0
 
         try:
+            start_spec = (
+                {
+                    **spec,
+                    "group_id": int(binding.group_id),
+                    "group_size": self._group_size,
+                }
+                if episode_embodiment == "robodojo"
+                else spec
+            )
+            start_kwargs: dict[str, Any] = {}
+            if start_route_key is not None:
+                start_kwargs["route_key"] = start_route_key
             inflight_start_task = asyncio.create_task(
-                self._call_env_tool(env_session_id, "session_start", spec)
+                self._call_env_tool(
+                    env_session_id, "session_start", start_spec, **start_kwargs
+                )
             )
             start_resp = await asyncio.shield(inflight_start_task)
             inflight_start_task = None
@@ -351,7 +403,9 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             env_started = True
 
             obs = start_resp.result
-            env_route_key = obs.get("worker_route_key")
+            env_route_key = obs.get("worker_route_key") or start_route_key
+            if obs.get("cameras"):
+                episode_cameras = tuple(str(c) for c in obs["cameras"])
             instruction = str(obs.get("instruction") or spec.get("instruction", ""))
             state: Optional[dict[str, dict[str, float]]] = obs["state"]
             image_data: Optional[list[str]] = list(obs["image_data"])
@@ -375,6 +429,8 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     feedback=feedback,
                     budget_left_pct=budget_left_pct,
                     tool_reply_payload=tool_reply_payload,
+                    embodiment=episode_embodiment,
+                    cameras=episode_cameras,
                 )
                 delta_input_ids = self._encode_turn_delta(
                     delta_text, turn_index=turn_index
@@ -457,7 +513,8 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         parsed_text,
                         enable_depth_tools=self._enable_depth_tools,
                         enable_zoom_crop=self._enable_zoom_crop,
-                        cameras=self._cameras,
+                        cameras=episode_cameras,
+                        embodiment=episode_embodiment,
                     )
                 except InvalidAction as exc:
                     format_errors += 1
@@ -537,6 +594,8 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     raise GroupDiscarded(f"env_step_failed: {step_resp.result}")
 
                 step_result = step_resp.result
+                if step_result.get("env_end_reason") == "unstable":
+                    raise GroupDiscarded("robodojo_env_unstable")
                 done = bool(step_result["done"])
                 episode_success = bool(
                     step_result.get("success", float(step_result["reward"]) > 0.0)
@@ -559,14 +618,48 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     tool_reply_payload = None
         finally:
             if inflight_start_task is not None:
+                if (
+                    episode_embodiment == "robodojo"
+                    and not inflight_start_task.done()
+                    and EmbodiedEnvToolWorker.TOOL_NAME
+                    in getattr(self, "tool_name_map", {})
+                ):
+                    # Unblock any sibling trajectories waiting on the cohort open barrier
+                    # without racing inflight_start_task on tool_worker_output_channel.
+                    try:
+                        put_kwargs: dict[str, Any] = {"async_op": True}
+                        if start_route_key is not None:
+                            put_kwargs["key"] = start_route_key
+                        await asyncio.wait_for(
+                            asyncio.shield(
+                                self._env_tool_channel()
+                                .put(
+                                    ToolChannelRequest(
+                                        session_id=env_session_id,
+                                        request_type="session_end",
+                                    ),
+                                    **put_kwargs,
+                                )
+                                .async_wait()
+                            ),
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        pass
                 try:
                     start_resp = await asyncio.wait_for(
                         asyncio.shield(inflight_start_task), timeout=30.0
                     )
-                    if start_resp.success:
+                    if start_resp.success and not (
+                        isinstance(start_resp.result, dict)
+                        and start_resp.result.get("closed") is True
+                    ):
                         env_started = True
                         if isinstance(start_resp.result, dict):
-                            env_route_key = start_resp.result.get("worker_route_key")
+                            env_route_key = (
+                                start_resp.result.get("worker_route_key")
+                                or start_route_key
+                            )
                 except Exception:
                     inflight_start_task.cancel()
                     inflight_start_task.add_done_callback(

@@ -79,6 +79,60 @@ def main(cfg) -> None:
         dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
     )
 
+    # Resolve EmbodiedEnvToolWorker placement and group-pinned RoboDojo routing
+    # before launching agentloop_group so both sides agree on worker ranks.
+    embodiment = str(cfg.rollout.model.get("embodiment", "libero")).strip().lower()
+    robodojo_cfg = OmegaConf.select(cfg, "tools.embodied_env.robodojo", default=None)
+    robodojo_tasks_cfg = cfg.data.get("robodojo_tasks", None)
+    has_robodojo = (
+        robodojo_cfg is not None
+        or embodiment in ("robodojo", "mixed", "libero+robodojo", "libero_robodojo")
+        or robodojo_tasks_cfg is not None
+    )
+    has_libero = embodiment != "robodojo"
+    if has_robodojo:
+        raw_sim_nodes = (
+            robodojo_cfg.get("node_ranks", None) if robodojo_cfg is not None else None
+        )
+        robodojo_node_ranks = (
+            [int(r) for r in raw_sim_nodes]
+            if raw_sim_nodes is not None and len(raw_sim_nodes) > 0
+            else list(rollout_node_ranks)
+        )
+        if has_libero:
+            env_tool_node_ranks = list(
+                dict.fromkeys([*rollout_node_ranks, *robodojo_node_ranks])
+            )
+            libero_node_set = set(rollout_node_ranks)
+        else:
+            env_tool_node_ranks = list(dict.fromkeys(robodojo_node_ranks))
+            libero_node_set = set()
+        robodojo_node_set = set(robodojo_node_ranks)
+        robodojo_worker_ranks = [
+            rank
+            for rank, node in enumerate(env_tool_node_ranks)
+            if node in robodojo_node_set
+        ]
+        libero_worker_ranks = [
+            rank
+            for rank, node in enumerate(env_tool_node_ranks)
+            if node in libero_node_set
+        ]
+        OmegaConf.update(
+            cfg,
+            "tools.embodied_env._robodojo_worker_ranks",
+            robodojo_worker_ranks,
+            force_add=True,
+        )
+        OmegaConf.update(
+            cfg,
+            "tools.embodied_env._libero_worker_ranks",
+            libero_worker_ranks,
+            force_add=True,
+        )
+    else:
+        env_tool_node_ranks = rollout_node_ranks
+
     # Embodied VLM AgentLoop workers on rollout nodes.
     agentloop_placement_strategy = NodePlacementStrategy(
         [placement.cluster_node_rank for placement in rollout_placements]
@@ -109,15 +163,19 @@ def main(cfg) -> None:
         cfg.algorithm.get("max_num_gen_batches", 1)
     )
     train_ds = EmbodiedTaskDataset(
-        task_suite_name=str(cfg.data.get("task_suite_name", "libero_gso")),
-        embodiment=str(cfg.rollout.model.get("embodiment", "libero")),
+        task_suite_name=cfg.data.get("task_suite_name", "libero_gso"),
+        embodiment=embodiment,
+        robodojo_tasks=robodojo_tasks_cfg,
+        robodojo_mix_ratio=cfg.data.get("robodojo_mix_ratio", None),
         task_id_filter=cfg.data.get("task_id_filter", None),
         specific_reset_id=cfg.data.get("specific_reset_id", None),
+        seeds_path=cfg.data.get("seeds_path", None),
+        num_layouts_per_task=int(cfg.data.get("num_layouts_per_task", 50)),
         min_size=min_dataset_size,
     )
 
-    # Stateful simulator tool workers placed across rollout nodes.
-    env_tool_placement = NodePlacementStrategy(rollout_node_ranks)
+    # Stateful simulator tool workers placed across rollout (and optional sim) nodes.
+    env_tool_placement = NodePlacementStrategy(env_tool_node_ranks)
     tool_workers = {
         EmbodiedEnvToolWorker.create_group(cfg).launch(
             cluster,
