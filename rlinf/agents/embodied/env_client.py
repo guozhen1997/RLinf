@@ -94,6 +94,8 @@ class _EnvDiscoveryInfo:
     shard_urls: tuple[str, ...]
     group_pinned: bool
     embodiment: str
+    s0_mode: str = "off"
+    enable_s0_controls: bool = False
 
 
 class EmbodiedEpisodeSession:
@@ -109,6 +111,8 @@ class EmbodiedEpisodeSession:
         initial_info: dict[str, Any],
         group_id: int | str,
         group_pinned: bool = False,
+        s0_mode: str = "off",
+        enable_s0_controls: bool = False,
     ) -> None:
         self.env_name = env_name
         self.embodiment = embodiment
@@ -117,6 +121,8 @@ class EmbodiedEpisodeSession:
         self.initial_info = dict(initial_info)
         self._group_id = group_id
         self._group_pinned = bool(group_pinned)
+        self.s0_mode = str(s0_mode)
+        self.enable_s0_controls = bool(enable_s0_controls)
         self._closed = False
 
     async def query(self, query_req: dict[str, Any]) -> dict[str, Any]:
@@ -162,6 +168,7 @@ class EmbodiedEpisodeSession:
                 "env_end_reason": info_d.get("env_end_reason"),
                 "progress_score": float(info_d.get("progress_score", 0.0)),
                 "task_score": float(info_d.get("task_score", 0.0)),
+                "s0_metrics": info_d.get("s0_metrics"),
             }
         if isinstance(raw, Mapping):
             return dict(raw)
@@ -271,11 +278,19 @@ class EmbodiedEnvRouter:
                 and isinstance(health.get("meta"), Mapping)
                 else {}
             )
+            from rlinf.envs.robot_use.s0.protocol import normalize_s0_mode
+
+            raw_s0_mode = normalize_s0_mode(spec_meta.get("s0_mode", "off"))
+            raw_s0_ctrl = bool(
+                spec_meta.get("enable_s0_controls", raw_s0_mode == "intent_aware")
+            )
             info = _EnvDiscoveryInfo(
                 head_url=head_url,
                 shard_urls=tuple(shard_urls_list),
                 group_pinned=bool(spec_meta.get("group_pinned", False)),
                 embodiment=str(spec_meta.get("embodiment") or key).strip().lower(),
+                s0_mode=raw_s0_mode,
+                enable_s0_controls=raw_s0_ctrl,
             )
             self._discovery[key] = info
             return info
@@ -353,6 +368,8 @@ class EmbodiedEnvRouter:
                     else {},
                     group_id=group_id,
                     group_pinned=info.group_pinned,
+                    s0_mode=info.s0_mode,
+                    enable_s0_controls=info.enable_s0_controls,
                 )
             except RPCError as exc:
                 msg_lower = str(exc).lower()

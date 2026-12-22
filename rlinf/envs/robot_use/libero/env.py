@@ -28,6 +28,10 @@ from typing import Any, Optional
 from rlinf.envs.robot_use.base import RobotUseEnv, cfg_get
 from rlinf.envs.robot_use.geometry import crop_zoom_region
 from rlinf.envs.robot_use.overlay import draw_coord_ruler, encode_rgb_to_png_b64
+from rlinf.envs.robot_use.s0.protocol import (
+    DEFAULT_FORCE_LIMIT_N,
+    normalize_s0_mode,
+)
 
 LIBERO_CAMERAS: tuple[str, ...] = ("agentview", "wrist")
 
@@ -116,6 +120,12 @@ class LiberoEpisodeBackend:
         seed: int = 7,
         enable_depth_tools: bool = True,
         overlay_coord_ruler: bool = True,
+        s0_mode: str = "off",
+        s0_checkpoint_path: Optional[str] = None,
+        s0_device: str = "cpu",
+        s0_force_limit_n: float = DEFAULT_FORCE_LIMIT_N["libero"],
+        s0_telemetry_path: Optional[str] = None,
+        s0_runtime: Any = None,
     ) -> None:
         self._spec = dict(spec)
         self._camera_height = int(camera_height)
@@ -125,6 +135,18 @@ class LiberoEpisodeBackend:
         self._seed = int(self._spec.get("seed", seed))
         self._enable_depth_tools = bool(enable_depth_tools)
         self._overlay_coord_ruler = bool(overlay_coord_ruler)
+        self._s0_mode = normalize_s0_mode(s0_mode)
+        self._s0_runtime = s0_runtime
+        if self._s0_runtime is None and self._s0_mode != "off":
+            from rlinf.envs.robot_use.s0.controller import S0LiberoRuntime
+
+            self._s0_runtime = S0LiberoRuntime(
+                mode=self._s0_mode,
+                checkpoint_path=s0_checkpoint_path,
+                device=s0_device,
+                default_force_limit_n=float(s0_force_limit_n),
+                telemetry_path=s0_telemetry_path,
+            )
         self._env: Any = None
         self._initial_native_budget = 0
         self._remaining_native_budget = 0
@@ -300,6 +322,8 @@ class LiberoEpisodeBackend:
         )
         self._done = False
         self._last_gripper_cmd = "open" if self._reset_gripper_open else "close"
+        if self._s0_runtime is not None:
+            self._s0_runtime.reset_episode()
         state, image_data = self._capture_obs()
         return {
             "state": state,
@@ -425,12 +449,19 @@ class LiberoEpisodeBackend:
                 "remaining_native_budget": self._remaining_native_budget,
             }
 
+        task_meta = {
+            "task_suite_name": self._spec.get("task_suite_name"),
+            "task_id": self._spec.get("task_id"),
+            "trial_id": self._spec.get("trial_id"),
+        }
         with self._no_render():
             result = execute_command(
                 self._env,
                 action,
                 native_budget=self._remaining_native_budget,
                 last_gripper_cmd=self._last_gripper_cmd,
+                s0_runtime=self._s0_runtime,
+                task_meta=task_meta,
             )
             if "last_gripper_cmd" in result:
                 self._last_gripper_cmd = str(result["last_gripper_cmd"])
@@ -456,7 +487,7 @@ class LiberoEpisodeBackend:
         image_data = None
         if not done:
             state, image_data = self._capture_obs()
-        return {
+        out_step: dict[str, Any] = {
             "state": state,
             "feedback": feedback,
             "image_data": image_data,
@@ -469,6 +500,9 @@ class LiberoEpisodeBackend:
             "remaining_native_budget": self._remaining_native_budget,
             "budget_left_pct": budget_left_pct,
         }
+        if "s0_metrics" in result:
+            out_step["s0_metrics"] = result["s0_metrics"]
+        return out_step
 
     def close(self) -> None:
         """Release the underlying simulator instance (idempotent)."""
@@ -502,6 +536,14 @@ def _libero_slot_worker_main(conn: Any, init_kwargs: dict[str, Any]) -> None:
     if egl_device_id is not None:
         os.environ["MUJOCO_EGL_DEVICE_ID"] = str(egl_device_id)
         os.environ["EGL_DEVICE_ID"] = str(egl_device_id)
+    # Build a single persistent S0 runtime lazily inside the worker try/except loop
+    # so OpenMP threads stay capped at 1 per slot process (preventing 128x64 thread
+    # oversubscription) and any checkpoint load error propagates cleanly over conn!
+    s0_mode = normalize_s0_mode(init_kwargs.get("s0_mode", "off"))
+    if s0_mode != "off":
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
+    shared_s0_runtime: Any = None
     backend: Optional[LiberoEpisodeBackend] = None
     try:
         while True:
@@ -513,9 +555,32 @@ def _libero_slot_worker_main(conn: Any, init_kwargs: dict[str, Any]) -> None:
                 break
             try:
                 if cmd == "open":
+                    if s0_mode != "off" and shared_s0_runtime is None:
+                        import torch
+
+                        try:
+                            torch.set_num_threads(1)
+                            torch.set_num_interop_threads(1)
+                        except RuntimeError:
+                            pass
+                        from rlinf.envs.robot_use.s0.controller import S0LiberoRuntime
+
+                        shared_s0_runtime = S0LiberoRuntime(
+                            mode=s0_mode,
+                            checkpoint_path=init_kwargs.get("s0_checkpoint_path"),
+                            device=str(init_kwargs.get("s0_device", "cpu")),
+                            default_force_limit_n=float(
+                                init_kwargs.get(
+                                    "s0_force_limit_n", DEFAULT_FORCE_LIMIT_N["libero"]
+                                )
+                            ),
+                            telemetry_path=init_kwargs.get("s0_telemetry_path"),
+                        )
                     if backend is not None:
                         backend.close()
-                    backend = LiberoEpisodeBackend(payload, **init_kwargs)
+                    backend = LiberoEpisodeBackend(
+                        payload, s0_runtime=shared_s0_runtime, **init_kwargs
+                    )
                     conn.send(("ok", backend.open()))
                 elif cmd == "step":
                     if backend is None:
@@ -684,11 +749,29 @@ class LiberoRobotUseEnv(RobotUseEnv):
             "enable_depth_tools": bool(cfg_get(cfg, "enable_depth_tools", True)),
             "overlay_coord_ruler": bool(cfg_get(cfg, "overlay_coord_ruler", True)),
             "egl_device_id": egl_device_id,
+            "s0_mode": normalize_s0_mode(cfg_get(cfg, "s0_mode", "off")),
+            "s0_checkpoint_path": cfg_get(cfg, "s0_checkpoint_path", None),
+            "s0_device": str(cfg_get(cfg, "s0_device", "cpu")),
+            "s0_force_limit_n": float(
+                cfg_get(cfg, "s0_force_limit_n", DEFAULT_FORCE_LIMIT_N["libero"])
+            ),
+            "s0_telemetry_path": cfg_get(cfg, "s0_telemetry_path", None),
         }
         self._request_timeout_s = float(cfg_get(cfg, "request_timeout_s", 300.0))
         self._use_subprocess = bool(cfg_get(cfg, "use_subprocess", use_subprocess))
         self._slot: Optional[_SubprocessLiberoSlot] = None
         self._inline_backend: Optional[LiberoEpisodeBackend] = None
+        self._inline_s0_runtime: Any = None
+
+    @classmethod
+    def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
+        spec = super().static_spec(cfg)
+        s0_mode = normalize_s0_mode(cfg_get(cfg, "s0_mode", "off"))
+        spec["s0_mode"] = s0_mode
+        spec["enable_s0_controls"] = bool(
+            cfg_get(cfg, "enable_s0_controls", s0_mode == "intent_aware")
+        )
+        return spec
 
     def reset(
         self,
@@ -709,8 +792,23 @@ class LiberoRobotUseEnv(RobotUseEnv):
         else:
             if self._inline_backend is not None:
                 self._inline_backend.close()
+            if (
+                self._inline_s0_runtime is None
+                and self._init_kwargs["s0_mode"] != "off"
+            ):
+                from rlinf.envs.robot_use.s0.controller import S0LiberoRuntime
+
+                self._inline_s0_runtime = S0LiberoRuntime(
+                    mode=self._init_kwargs["s0_mode"],
+                    checkpoint_path=self._init_kwargs["s0_checkpoint_path"],
+                    device=self._init_kwargs["s0_device"],
+                    default_force_limit_n=self._init_kwargs["s0_force_limit_n"],
+                    telemetry_path=self._init_kwargs["s0_telemetry_path"],
+                )
             kw = {k: v for k, v in self._init_kwargs.items() if k != "egl_device_id"}
-            self._inline_backend = LiberoEpisodeBackend(episode_spec, **kw)
+            self._inline_backend = LiberoEpisodeBackend(
+                episode_spec, s0_runtime=self._inline_s0_runtime, **kw
+            )
             raw = self._inline_backend.open()
         cameras = list(raw.get("cameras") or LIBERO_CAMERAS)
         obs = {
@@ -758,6 +856,8 @@ class LiberoRobotUseEnv(RobotUseEnv):
             "remaining_native_budget": res.get("remaining_native_budget"),
             "budget_left_pct": res.get("budget_left_pct"),
         }
+        if "s0_metrics" in res:
+            info["s0_metrics"] = res["s0_metrics"]
         return obs, reward, terminated, truncated, info
 
     def query(self, request: dict[str, Any]) -> dict[str, Any]:

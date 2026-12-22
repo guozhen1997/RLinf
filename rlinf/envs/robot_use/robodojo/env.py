@@ -18,15 +18,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 from uuid import uuid4
 
-from rlinf.envs.robot_use.base import RobotUseEnv, to_plain_dict
+from rlinf.envs.robot_use.base import RobotUseEnv, cfg_get, to_plain_dict
 from rlinf.envs.robot_use.robodojo.cohort_pool import RoboDojoGroupCohortPool
-from rlinf.envs.robot_use.robodojo.tools import ROBODOJO_CAMERAS
+from rlinf.envs.robot_use.robodojo.tools import (
+    ROBODOJO_CAMERAS,
+    strip_s0_fields_for_robodojo,
+    synthesize_robodojo_s0_feedback,
+)
+from rlinf.envs.robot_use.s0.protocol import DEFAULT_FORCE_LIMIT_N, normalize_s0_mode
+from rlinf.envs.robot_use.s0.telemetry import S0TelemetryRecorder
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "RoboDojoRobotUseEnv",
@@ -213,6 +222,33 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         self._active_session_id: Optional[str] = None
         self._release_generation: int = 0
         self._closed = False
+        self._s0_mode = normalize_s0_mode(self._cfg.get("s0_mode", "off"))
+        if self._s0_mode != "off":
+            logger.warning(
+                "RoboDojoRobotUseEnv initialized with s0_mode=%r: Isaac Sim cohort "
+                "does not yet run an inline 100Hz neural S0 controller; only kinematic "
+                "proxy feedback & telemetry will be emitted (force_violation stays False).",
+                self._s0_mode,
+            )
+        self._s0_force_limit_n = float(
+            self._cfg.get("s0_force_limit_n", DEFAULT_FORCE_LIMIT_N["robodojo"])
+        )
+        t_path = self._cfg.get("s0_telemetry_path")
+        self._s0_telemetry: Optional[S0TelemetryRecorder] = (
+            S0TelemetryRecorder(t_path) if t_path and self._s0_mode != "off" else None
+        )
+        self._last_state: Optional[dict[str, dict[str, float]]] = None
+        self._active_task_meta: dict[str, Any] = {}
+
+    @classmethod
+    def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
+        spec = super().static_spec(cfg)
+        s0_mode = normalize_s0_mode(cfg_get(cfg, "s0_mode", "off"))
+        spec["s0_mode"] = s0_mode
+        spec["enable_s0_controls"] = bool(
+            cfg_get(cfg, "enable_s0_controls", s0_mode == "intent_aware")
+        )
+        return spec
 
     @property
     def pool(self) -> RoboDojoGroupCohortPool:
@@ -271,6 +307,11 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             raise RuntimeError("RoboDojoRobotUseEnv.reset() cancelled during open.")
 
         cameras = list(raw.get("cameras") or ROBODOJO_CAMERAS)
+        self._last_state = raw.get("state")
+        self._active_task_meta = {
+            "task_name": episode_spec.get("task_name"),
+            "layout_id": episode_spec.get("layout_id"),
+        }
         obs = {
             "instruction": raw.get("instruction"),
             "state": raw.get("state"),
@@ -291,17 +332,49 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         """Submit one Robot-Use motion tool command to the cohort step barrier."""
         if self._active_session_id is None:
             raise RuntimeError("RoboDojoRobotUseEnv.step() called before reset().")
-        res = await self._pool.step_session(self._active_session_id, action)
+        prev_state = self._last_state
+        wire_action = (
+            strip_s0_fields_for_robodojo(action) if isinstance(action, dict) else action
+        )
+        res = await self._pool.step_session(self._active_session_id, wire_action)
         done = bool(res.get("done", False))
         success = bool(res.get("success", False))
         terminated = done and success
         truncated = done and not success
         reward = float(res.get("reward", 0.0))
         cameras = list(res.get("cameras") or ROBODOJO_CAMERAS)
+        curr_state = res.get("state")
+        self._last_state = curr_state
+        feedback = res.get("feedback")
+        s0_metrics: Optional[dict[str, Any]] = None
+        if self._s0_mode != "off" and isinstance(action, dict):
+            intent, s0_fb = synthesize_robodojo_s0_feedback(
+                cmd=action,
+                outcome=str(res.get("outcome") or ""),
+                prev_state=prev_state,
+                curr_state=curr_state,
+                steps_executed=int(res.get("native_steps", 0)),
+                default_force_limit_n=self._s0_force_limit_n,
+            )
+            s0_metrics = s0_fb.to_metrics_dict()
+            if self._s0_mode == "intent_aware" and isinstance(feedback, dict):
+                feedback = dict(feedback)
+                feedback["s0"] = s0_fb.to_feedback_dict()
+            if self._s0_telemetry is not None:
+                await asyncio.to_thread(
+                    self._s0_telemetry.record,
+                    embodiment="robodojo",
+                    cmd=action,
+                    intent=intent,
+                    feedback=s0_fb,
+                    prev_state=prev_state,
+                    curr_state=curr_state,
+                    task_meta=self._active_task_meta,
+                )
         obs = {
-            "state": res.get("state"),
+            "state": curr_state,
             "image_data": res.get("image_data"),
-            "feedback": res.get("feedback"),
+            "feedback": feedback,
             "budget_left_pct": res.get("budget_left_pct"),
             "cameras": cameras,
         }
@@ -317,6 +390,8 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             "task_score": float(res.get("task_score", 0.0)),
             "timing": res.get("timing"),
         }
+        if s0_metrics is not None:
+            info["s0_metrics"] = s0_metrics
         return obs, reward, terminated, truncated, info
 
     async def query(self, request: dict[str, Any]) -> dict[str, Any]:

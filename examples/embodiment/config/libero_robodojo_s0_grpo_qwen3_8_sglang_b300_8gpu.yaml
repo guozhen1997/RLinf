@@ -1,0 +1,43 @@
+# Single-node 8xB300 Stage 3 VLM + System-0 (S0) multi-embodiment async RL
+# mixing LIBERO (single-arm Franka + neural S0BaseStudentPolicy) and RoboDojo
+# (dual-arm ARX X5 + S0 intent/telemetry adapter) over RLinf's unified EnvServer.
+#
+# Strict multi-tier reward ordering:
+#   safe_success (up to 1.00)
+#     > unsafe_success (>= 1 - length_penalty_alpha(0.15) - s0_safety_penalty_alpha(0.15) = 0.70)
+#     > partial staged progress (<= dense_reward_weight = 0.50)
+#     > failure (0.00)
+#
+# Launch:
+#   bash examples/embodiment/run_vlm_policy.sh \
+#     libero_robodojo_s0_grpo_qwen3_8_sglang_b300_8gpu \
+#     envs.libero.s0_checkpoint_path=/mnt/public/guozhen/s0_mjwarp/runs/s0_4robot_v5/stage2_student/student_best.pt
+
+defaults:
+  - libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu
+  - _self_
+
+runner:
+  experiment_name: "libero_robodojo_s0_grpo_qwen3_8_sglang_b300_8gpu"
+  logger:
+    experiment_name: "libero_robodojo_s0_grpo_qwen3_8_sglang_b300_8gpu"
+
+agentloop:
+  # 1.0 - 0.15 (length) - 0.15 (s0 safety) = 0.70 > dense_reward_weight (0.50)
+  s0_safety_penalty_alpha: 0.15
+  s0_max_violations_for_full_penalty: 3
+  dense_reward_weight: 0.50
+
+envs:
+  libero:
+    s0_mode: "intent_aware"
+    s0_checkpoint_path: null
+    s0_device: "cpu"
+    s0_force_limit_n: 18.0
+    s0_telemetry_path: "${runner.output_dir}/${runner.experiment_name}/s0_libero_telemetry.jsonl"
+
+  robodojo:
+    # Kept "off" by default until Isaac Sim RoboDojo hosts an inline 100Hz S0 torque loop
+    # (prevents proxy kinematic feedback from poisoning mixed LIBERO+RoboDojo RL).
+    s0_mode: "off"
+    s0_force_limit_n: 18.0

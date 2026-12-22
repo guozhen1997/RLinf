@@ -86,6 +86,42 @@ def compute_length_penalized_success_reward(
     return float(1.0 - eff_alpha * excess)
 
 
+def compute_s0_shaped_success_reward(
+    gen_tokens: int,
+    *,
+    length_penalty_alpha: float = 0.0,
+    target_tokens: int = 12000,
+    cap_tokens: int = 60000,
+    s0_force_violations: int = 0,
+    s0_safety_penalty_alpha: float = 0.0,
+    s0_max_violations: int = 3,
+) -> float:
+    """Apply bounded length + S0 physical-safety shaping to a successful episode.
+
+    Strictly preserves the reward hierarchy:
+    ``safe_success > unsafe_success > partial_progress > failure (0.0)``
+    so GRPO/REINFORCE incentivizes compliant S0 tool usage without ever rewarding
+    task failure over task completion. Failed episodes must never call this.
+    """
+    base = compute_length_penalized_success_reward(
+        gen_tokens,
+        alpha=length_penalty_alpha,
+        target_tokens=target_tokens,
+        cap_tokens=cap_tokens,
+    )
+    eff_s0_alpha = float(s0_safety_penalty_alpha)
+    if eff_s0_alpha <= 0.0 or int(s0_force_violations) <= 0:
+        return base
+    if float(length_penalty_alpha) + eff_s0_alpha >= 1.0:
+        raise ValueError(
+            "length_penalty_alpha + s0_safety_penalty_alpha must be < 1.0, "
+            f"got {length_penalty_alpha} + {eff_s0_alpha}"
+        )
+    denom = max(float(s0_max_violations), 1.0)
+    frac = min(max(float(s0_force_violations) / denom, 0.0), 1.0)
+    return float(base - eff_s0_alpha * frac)
+
+
 class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     """Async multi-turn VLM-as-Policy agent loop on SessionServer + EnvServer.
 
@@ -112,6 +148,10 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     _enable_depth_tools: bool = True
     _enable_zoom_crop: bool = False
     _overlay_coord_ruler: bool = True
+    _enable_s0_controls: bool = False
+    _s0_safety_penalty_alpha: float = 0.0
+    _s0_max_violations_for_full_penalty: int = 3
+    _track_s0_metrics: bool = False
     _max_query_turns_per_action: int = 3
     _max_query_turns_per_episode: int = 16
     _max_format_errors_per_episode: int = 2
@@ -182,25 +222,43 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         self._enable_depth_tools = bool(embodied_cfg.get("enable_depth_tools", True))
         self._enable_zoom_crop = bool(embodied_cfg.get("enable_zoom_crop", False))
         self._overlay_coord_ruler = bool(embodied_cfg.get("overlay_coord_ruler", True))
+        self._enable_s0_controls = bool(
+            agentloop_cfg.get(
+                "enable_s0_controls",
+                embodied_cfg.get("enable_s0_controls", False),
+            )
+        )
 
         # Per-environment tool flags and EnvServer endpoints.
+        from rlinf.envs.robot_use.s0.protocol import normalize_s0_mode
+
         resolved_envs = resolve_embodied_envs_cfg(cfg)
-        self._env_tool_options = {
-            name: {
+        self._env_tool_options = {}
+        any_s0_active = self._enable_s0_controls
+        for name, entry in resolved_envs.items():
+            ecfg = entry["env_cfg"]
+            s0_mode = normalize_s0_mode(ecfg.get("s0_mode", "off"))
+            env_s0_controls = bool(
+                ecfg.get(
+                    "enable_s0_controls",
+                    self._enable_s0_controls or s0_mode == "intent_aware",
+                )
+            )
+            if s0_mode != "off" or env_s0_controls:
+                any_s0_active = True
+            self._env_tool_options[name] = {
                 "enable_depth_tools": bool(
-                    entry["env_cfg"].get("enable_depth_tools", self._enable_depth_tools)
+                    ecfg.get("enable_depth_tools", self._enable_depth_tools)
                 ),
                 "enable_zoom_crop": bool(
-                    entry["env_cfg"].get("enable_zoom_crop", self._enable_zoom_crop)
+                    ecfg.get("enable_zoom_crop", self._enable_zoom_crop)
                 ),
                 "overlay_coord_ruler": bool(
-                    entry["env_cfg"].get(
-                        "overlay_coord_ruler", self._overlay_coord_ruler
-                    )
+                    ecfg.get("overlay_coord_ruler", self._overlay_coord_ruler)
                 ),
+                "enable_s0_controls": env_s0_controls,
+                "s0_mode": s0_mode,
             }
-            for name, entry in resolved_envs.items()
-        }
         raw_endpoints = OmegaConf.select(cfg, "agentloop.env_endpoints", default=None)
         endpoints: dict[str, str] = {}
         if raw_endpoints is not None:
@@ -250,17 +308,45 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 embodied_cfg.get("length_cap_tokens", 60000),
             )
         )
+        self._s0_safety_penalty_alpha = float(
+            agentloop_cfg.get(
+                "s0_safety_penalty_alpha",
+                embodied_cfg.get("s0_safety_penalty_alpha", 0.0),
+            )
+        )
+        self._s0_max_violations_for_full_penalty = int(
+            agentloop_cfg.get(
+                "s0_max_violations_for_full_penalty",
+                embodied_cfg.get("s0_max_violations_for_full_penalty", 3),
+            )
+        )
+        if self._s0_safety_penalty_alpha < 0.0:
+            raise ValueError(
+                "agentloop.s0_safety_penalty_alpha must be >= 0, "
+                f"got {self._s0_safety_penalty_alpha}"
+            )
+        if self._length_penalty_alpha + self._s0_safety_penalty_alpha >= 1.0:
+            raise ValueError(
+                "length_penalty_alpha + s0_safety_penalty_alpha must be < 1.0, "
+                f"got {self._length_penalty_alpha} + {self._s0_safety_penalty_alpha}"
+            )
+        self._track_s0_metrics = bool(
+            any_s0_active or self._s0_safety_penalty_alpha > 0.0
+        )
         self._dense_reward_weight = float(agentloop_cfg.get("dense_reward_weight", 0.0))
         if self._dense_reward_weight < 0.0:
             raise ValueError(
                 f"agentloop.dense_reward_weight must be >= 0, got "
                 f"{self._dense_reward_weight}"
             )
-        max_dense_weight = 1.0 - self._length_penalty_alpha
+        max_dense_weight = (
+            1.0 - self._length_penalty_alpha - self._s0_safety_penalty_alpha
+        )
         if self._dense_reward_weight >= max_dense_weight:
             raise ValueError(
                 f"agentloop.dense_reward_weight ({self._dense_reward_weight}) "
-                f"must be strictly less than 1 - length_penalty_alpha "
+                "must be strictly less than "
+                f"1 - length_penalty_alpha - s0_safety_penalty_alpha "
                 f"({max_dense_weight:.3f}) so partial progress never outscores "
                 "a full episode success."
             )
@@ -276,18 +362,20 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             )
         return self._processor
 
-    def _tool_flags_for(self, env_name: str) -> tuple[bool, bool, bool]:
+    def _tool_flags_for(self, env_name: str) -> tuple[bool, bool, bool, bool]:
         opts = self._env_tool_options.get(env_name)
         if opts is None:
             return (
                 self._enable_depth_tools,
                 self._enable_zoom_crop,
                 self._overlay_coord_ruler,
+                self._enable_s0_controls,
             )
         return (
             bool(opts.get("enable_depth_tools", self._enable_depth_tools)),
             bool(opts.get("enable_zoom_crop", self._enable_zoom_crop)),
             bool(opts.get("overlay_coord_ruler", self._overlay_coord_ruler)),
+            bool(opts.get("enable_s0_controls", self._enable_s0_controls)),
         )
 
     def _estimate_obs_tokens(self, delta_text: str, num_images: int) -> int:
@@ -317,6 +405,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         enable_depth_tools: Optional[bool] = None,
         enable_zoom_crop: Optional[bool] = None,
         overlay_coord_ruler: Optional[bool] = None,
+        enable_s0_controls: Optional[bool] = None,
     ) -> str:
         processor = self._processor_or_load()
         eff_embodiment = (
@@ -338,6 +427,11 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             if overlay_coord_ruler is None
             else bool(overlay_coord_ruler)
         )
+        eff_s0 = (
+            self._enable_s0_controls
+            if enable_s0_controls is None
+            else bool(enable_s0_controls)
+        )
         if tool_reply_payload is not None:
             user_content = build_tool_reply_content(tool_reply_payload, image_data)
         else:
@@ -355,6 +449,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             enable_zoom_crop=eff_zoom,
             overlay_coord_ruler=eff_ruler,
             embodiment=eff_embodiment,
+            enable_s0_controls=eff_s0,
         )
 
         user_msg = {"role": "user", "content": user_content}
@@ -397,7 +492,9 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             str(spec.get("embodiment", self._embodiment)).strip().lower()
         )
         env_name = str(spec.get("env_name") or episode_embodiment).strip().lower()
-        enable_depth, enable_zoom, overlay_ruler = self._tool_flags_for(env_name)
+        enable_depth, enable_zoom, overlay_ruler, enable_s0 = self._tool_flags_for(
+            env_name
+        )
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
 
         ep: Optional[EmbodiedEpisodeSession] = None
@@ -409,6 +506,13 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         query_turns = 0
         consec_queries = 0
         format_errors = 0
+        s0_peak_force_n = 0.0
+        s0_force_violations = 0
+        s0_interrupt_count = 0
+        s0_explicit_intent_turns = 0
+        eff_s0_mode = str(
+            (self._env_tool_options.get(env_name) or {}).get("s0_mode", "off")
+        )
 
         try:
             try:
@@ -432,6 +536,12 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
 
             obs = ep.initial_obs
             episode_embodiment = ep.embodiment or episode_embodiment
+            # Respect S0 capabilities discovered from external EnvServer GET /health
+            ep_s0_mode = getattr(ep, "s0_mode", "off")
+            if ep_s0_mode and ep_s0_mode != "off":
+                eff_s0_mode = str(ep_s0_mode)
+            if getattr(ep, "enable_s0_controls", False):
+                enable_s0 = True
             if obs.get("cameras"):
                 episode_cameras = tuple(str(c) for c in obs["cameras"])
             elif "embodiment" in spec:
@@ -468,6 +578,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     enable_depth_tools=enable_depth,
                     enable_zoom_crop=enable_zoom,
                     overlay_coord_ruler=overlay_ruler,
+                    enable_s0_controls=enable_s0,
                 )
                 delta_input_ids = self._encode_turn_delta(
                     delta_text, turn_index=turn_index
@@ -606,6 +717,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         enable_zoom_crop=enable_zoom,
                         cameras=episode_cameras,
                         embodiment=episode_embodiment,
+                        enable_s0_controls=enable_s0,
                     )
                 except InvalidAction as exc:
                     format_errors += 1
@@ -674,6 +786,8 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     continue
 
                 consec_queries = 0
+                if isinstance(cmd, dict) and cmd.get("s0") is not None:
+                    s0_explicit_intent_turns += 1
                 try:
                     step_result = await ep.step(cmd)
                 except asyncio.CancelledError:
@@ -709,6 +823,15 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         best_progress_score,
                         min(max(float(step_progress), 0.0), 1.0),
                     )
+                s0_step_m = step_result.get("s0_metrics")
+                if isinstance(s0_step_m, dict):
+                    s0_peak_force_n = max(
+                        s0_peak_force_n, float(s0_step_m.get("peak_force_n", 0.0))
+                    )
+                    if bool(s0_step_m.get("force_violation", False)):
+                        s0_force_violations += 1
+                    if bool(s0_step_m.get("is_interrupt", False)):
+                        s0_interrupt_count += 1
                 reward = float(step_result["reward"])
                 is_end[turn_index] = done
                 turn_index += 1
@@ -744,12 +867,30 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             "format_errors": [float(format_errors)],
             "is_robodojo": [is_robodojo],
         }
+        # Keep extra_fields_train key schema strictly invariant across all trajectories
+        # & groups in a run (prevents SessionServer / DynamicRolloutResult key mismatch!).
+        if self._track_s0_metrics:
+            extra_fields_train["s0_peak_force_n"] = [float(s0_peak_force_n)]
+            extra_fields_train["s0_force_violations"] = [float(s0_force_violations)]
+            extra_fields_train["s0_interrupt_count"] = [float(s0_interrupt_count)]
+            extra_fields_train["s0_explicit_intent_turns"] = [
+                float(s0_explicit_intent_turns)
+            ]
         if episode_success:
-            reward = compute_length_penalized_success_reward(
+            # Never penalize VLM for unobservable S0 events in transparent mode!
+            eff_s0_safety_alpha = (
+                self._s0_safety_penalty_alpha
+                if (enable_s0 or eff_s0_mode == "intent_aware")
+                else 0.0
+            )
+            reward = compute_s0_shaped_success_reward(
                 gen_tokens,
-                alpha=self._length_penalty_alpha,
+                length_penalty_alpha=self._length_penalty_alpha,
                 target_tokens=self._length_target_tokens,
                 cap_tokens=self._length_cap_tokens,
+                s0_force_violations=s0_force_violations,
+                s0_safety_penalty_alpha=eff_s0_safety_alpha,
+                s0_max_violations=self._s0_max_violations_for_full_penalty,
             )
         elif self._dense_reward_weight > 0.0 and best_progress_score > 0.0:
             reward = float(best_progress_score * self._dense_reward_weight)

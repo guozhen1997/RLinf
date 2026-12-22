@@ -987,6 +987,10 @@ class MAFSDPActor(FSDPActor):
             ("extra:query_turns", "query_turns"),
             ("extra:format_errors", "format_errors"),
             ("extra:is_robodojo", "robodojo_ratio"),
+            ("extra:s0_peak_force_n", "s0/peak_force_n"),
+            ("extra:s0_force_violations", "s0/force_violations"),
+            ("extra:s0_interrupt_count", "s0/interrupt_count"),
+            ("extra:s0_explicit_intent_turns", "s0/explicit_intent_turns"),
         ):
             if extra_key in batch:
                 vals = batch[extra_key].to(

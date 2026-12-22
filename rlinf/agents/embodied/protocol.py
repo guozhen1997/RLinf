@@ -22,6 +22,14 @@ import re
 from typing import Any
 
 from rlinf.envs.robot_use.overlay import draw_coord_ruler
+from rlinf.envs.robot_use.s0.protocol import (
+    DEFAULT_FORCE_LIMIT_N,
+    MIN_FORCE_LIMIT_N,
+    S0_COMPLIANCE_MODES,
+    S0_SINGLE_ARM_SKILLS,
+    S0_SKILLS,
+    parse_s0_intent_fields,
+)
 
 LIBERO_SCHEMA: dict[str, tuple[str, ...]] = {
     "arm": ("x", "y", "z", "roll", "pitch", "yaw"),
@@ -198,6 +206,7 @@ def _robodojo_system_prompt(
     enable_depth_tools: bool = True,
     enable_zoom_crop: bool = False,
     overlay_coord_ruler: bool = True,
+    enable_s0_controls: bool = False,
 ) -> str:
     """System prompt for dual-arm ARX X5 manipulation in RoboDojo."""
     ruler_note = (
@@ -254,6 +263,22 @@ def _robodojo_system_prompt(
             "arms to their initial Turn 0 `(x, y, z, roll, pitch, yaw)` poses.",
         ]
     )
+    if enable_s0_controls:
+        max_f_rd = DEFAULT_FORCE_LIMIT_N["robodojo"]
+        tool_lines.append(
+            "- Optional physical compliance fields on `move_to`/`move_delta`: "
+            f'`"compliance"` in {list(S0_COMPLIANCE_MODES)} (default `"auto"`), '
+            f'`"skill"` in {list(S0_SKILLS)} (e.g. `"bimanual_couple"`, `"compliant_insert"`, '
+            f'"articulated_follow", "surface_slide"), and optional `"force_limit"` in Newtons '
+            f"within [{MIN_FORCE_LIMIT_N}, {max_f_rd}] (values above {max_f_rd} N are clamped to hardware ceiling)."
+        )
+        strategy_lines.append(
+            "- Use `compliance='soft_z'` when descending near the table, `compliance='compliant_xy'` "
+            "or `skill='compliant_insert'` for tight insertions, and `skill='bimanual_couple'` for "
+            "coupled two-hand lifts. If `feedback.s0.event` reports `FORCE_LIMIT_HIT`, "
+            "`JAMMED_RECOVERY`, or `SLIP_DETECTED`, retract slightly along signed `contact_axis` "
+            "(e.g. `+z` means push/retract upward) and re-align instead of pushing harder."
+        )
     return (
         "You are controlling a dual-arm ARX X5 robot in closed loop. Each turn you see the robot state, "
         "execution feedback, and camera images, and reply with ONE tool call.\n\n"
@@ -294,6 +319,7 @@ def system_prompt(
     enable_zoom_crop: bool = False,
     overlay_coord_ruler: bool = True,
     embodiment: str = "libero",
+    enable_s0_controls: bool = False,
 ) -> str:
     """Return the embodied system prompt with explicit coordinates and tool schema."""
     if str(embodiment).strip().lower() == "robodojo":
@@ -302,6 +328,7 @@ def system_prompt(
             enable_depth_tools=enable_depth_tools,
             enable_zoom_crop=enable_zoom_crop,
             overlay_coord_ruler=overlay_coord_ruler,
+            enable_s0_controls=enable_s0_controls,
         )
     ruler_note = (
         "Yellow coordinate rulers on the top/left edges mark normalized coordinates "
@@ -343,6 +370,21 @@ def system_prompt(
         "descend to grasp height, `set_gripper` to `close`, check `gripper_status == 'holding_object'`, "
         "lift up (`+10` cm), move above destination, lower, and `set_gripper` to `open`."
     )
+    if enable_s0_controls:
+        max_f_lib = DEFAULT_FORCE_LIMIT_N["libero"]
+        tool_lines.append(
+            "- Optional physical compliance fields on `move_to`/`move_delta`: "
+            f'`"compliance"` in {list(S0_COMPLIANCE_MODES)} (default `"auto"`), '
+            f'`"skill"` in {list(S0_SINGLE_ARM_SKILLS)}, and optional `"force_limit"` in Newtons '
+            f"within [{MIN_FORCE_LIMIT_N}, {max_f_lib}] (lower values tighten contact safety; hardware ceiling is {max_f_lib} N)."
+        )
+        strategy_lines.append(
+            "- Use `compliance='soft_z'` when descending onto surfaces, `skill='compliant_insert'` "
+            "for tight placements/insertions, and `skill='articulated_follow'` when opening drawers/doors. "
+            "If `feedback.s0.event` reports `FORCE_LIMIT_HIT`, `JAMMED_RECOVERY`, or `SLIP_DETECTED`, "
+            "move along signed `contact_axis` (e.g. `+z` = move up away from table, `-x` = move along -x) "
+            "and re-align instead of retrying the same blocked motion."
+        )
     return (
         "You are controlling a Franka robot arm in closed loop. Each turn you see the robot state, "
         "execution feedback, and camera images, and reply with ONE tool call.\n\n"
@@ -444,6 +486,7 @@ def parse_command(
     enable_zoom_crop: bool = False,
     cameras: tuple[str, ...] | None = None,
     embodiment: str = "libero",
+    enable_s0_controls: bool = False,
 ) -> dict[str, Any]:
     """Parse and strictly validate one embodied JSON tool command."""
     emb = str(embodiment).strip().lower()
@@ -521,8 +564,21 @@ def parse_command(
         ]
         return {"tool": "zoom_crop", "camera": cam, "bbox": coords}
 
+    s0_fields: dict[str, Any] | None = None
+    if enable_s0_controls:
+        allowed_skills = S0_SKILLS if emb == "robodojo" else S0_SINGLE_ARM_SKILLS
+        try:
+            s0_fields = parse_s0_intent_fields(
+                cmd, strict=True, allowed_skills=allowed_skills
+            )
+        except ValueError as exc:
+            raise InvalidAction(str(exc)) from exc
+
     if emb == "robodojo":
-        return _parse_robodojo_motion_command(tool, cmd)
+        parsed_rd = _parse_robodojo_motion_command(tool, cmd)
+        if s0_fields is not None:
+            parsed_rd["s0"] = s0_fields
+        return parsed_rd
 
     if tool == "move_to":
         parsed: dict[str, Any] = {"tool": "move_to"}
@@ -534,6 +590,8 @@ def parse_command(
                 require_any=True,
             )
         )
+        if s0_fields is not None:
+            parsed["s0"] = s0_fields
         return parsed
 
     if tool == "move_delta":
@@ -546,13 +604,18 @@ def parse_command(
                 require_any=False,
             )
         )
+        if s0_fields is not None:
+            parsed["s0"] = s0_fields
         return parsed
 
     # set_gripper
     state = str(cmd.get("state", "")).strip().lower()
     if state not in ("open", "close"):
         raise InvalidAction("set_gripper.state must be 'open' or 'close'")
-    return {"tool": "set_gripper", "state": state}
+    parsed_g: dict[str, Any] = {"tool": "set_gripper", "state": state}
+    if s0_fields is not None:
+        parsed_g["s0"] = s0_fields
+    return parsed_g
 
 
 def _parse_robodojo_motion_command(tool: str, cmd: dict[str, Any]) -> dict[str, Any]:

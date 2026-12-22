@@ -4922,6 +4922,66 @@ def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
         )
 
 
+def _validate_s0_cfg(cfg: DictConfig) -> None:
+    """Validate optional System-0 (S0) runtime & reward-shaping fields fail-fast."""
+    from rlinf.envs.robot_use.s0.protocol import (
+        MAX_FORCE_LIMIT_N,
+        MIN_FORCE_LIMIT_N,
+        normalize_s0_mode,
+    )
+
+    agentloop_cfg = OmegaConf.select(cfg, "agentloop", default=None)
+    if agentloop_cfg is not None:
+        len_alpha = float(agentloop_cfg.get("length_penalty_alpha", 0.0) or 0.0)
+        s0_alpha = float(agentloop_cfg.get("s0_safety_penalty_alpha", 0.0) or 0.0)
+        dense_w = float(agentloop_cfg.get("dense_reward_weight", 0.0) or 0.0)
+        if s0_alpha < 0.0:
+            raise ValueError(
+                f"agentloop.s0_safety_penalty_alpha must be >= 0, got {s0_alpha}"
+            )
+        if len_alpha + s0_alpha >= 1.0:
+            raise ValueError(
+                "agentloop.length_penalty_alpha + s0_safety_penalty_alpha must be < 1.0, "
+                f"got {len_alpha} + {s0_alpha}"
+            )
+        if dense_w >= (1.0 - len_alpha - s0_alpha):
+            raise ValueError(
+                f"agentloop.dense_reward_weight ({dense_w}) must be < "
+                f"1 - length_penalty_alpha - s0_safety_penalty_alpha ({1.0 - len_alpha - s0_alpha:.3f})."
+            )
+
+    s0_blocks: list[tuple[str, Any]] = []
+    tools_emb = OmegaConf.select(cfg, "tools.embodied_env", default=None)
+    if tools_emb is not None:
+        s0_blocks.append(("tools.embodied_env", tools_emb))
+    envs_cfg = OmegaConf.select(cfg, "envs", default=None)
+    if envs_cfg is not None and isinstance(envs_cfg, (dict, DictConfig)):
+        for env_name, env_entry in envs_cfg.items():
+            if isinstance(env_entry, (dict, DictConfig)):
+                s0_blocks.append((f"envs.{env_name}", env_entry))
+
+    for prefix, block in s0_blocks:
+        raw_mode = block.get("s0_mode", None)
+        if raw_mode is not None:
+            mode = normalize_s0_mode(raw_mode)
+        else:
+            mode = "off"
+        raw_flim = block.get("s0_force_limit_n", None)
+        if raw_flim is not None:
+            flim = float(raw_flim)
+            if not (MIN_FORCE_LIMIT_N <= flim <= MAX_FORCE_LIMIT_N):
+                raise ValueError(
+                    f"{prefix}.s0_force_limit_n must be within "
+                    f"[{MIN_FORCE_LIMIT_N}, {MAX_FORCE_LIMIT_N}], got {flim}"
+                )
+        ckpt = block.get("s0_checkpoint_path", None)
+        if mode != "off" and ckpt:
+            if not os.path.isfile(str(ckpt)):
+                raise FileNotFoundError(
+                    f"{prefix}.s0_checkpoint_path does not exist: {ckpt!r}"
+                )
+
+
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     load_user_extension_module()
     OmegaConf.set_struct(cfg, True)
@@ -4973,6 +5033,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
     cfg = validate_score_centering_cfg(cfg)
+    _validate_s0_cfg(cfg)
 
     # Init cluster
     Cluster(

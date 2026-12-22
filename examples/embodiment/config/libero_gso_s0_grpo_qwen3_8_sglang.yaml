@@ -1,0 +1,52 @@
+# Async VLM-as-Policy + System-0 (S0) RL on LIBERO-GSO.
+#
+# Architecture:
+#   - High-level VLM (Qwen3.8-27B via SGLang + FSDP2 REINFORCE/GRPO) outputs
+#     sparse semantic tool calls (`pixel_to_3d`, `move_to`, `move_delta`,
+#     `set_gripper`) with optional S0 physical intent (`compliance`, `skill`,
+#     `force_limit`).
+#   - Low-level frozen S0-Base Student (`~4.23M` params, `student_best.pt`) runs
+#     inside each LIBERO EnvServer slot process with Decoupled Contact-Latched
+#     Gating (0.00cm free-space bias + pre-armed stiffness softening + force
+#     ceiling back-off) and emits structured `feedback.s0` physical interrupts.
+#   - Reward hierarchy (strictly order-preserving for GRPO/DAPO):
+#       safe_success (1.0) > unsafe_success (>= 0.70) >> failure (0.0)
+#   - Optional JSONL telemetry flywheel (`s0_telemetry_path`) logs real VLM
+#     contact faults / force-limit hits for periodic offline S0 hard-fault RL.
+#
+# Modes:
+#   1) Zero-finetuning A/B eval / transparent RL (VLM prompt unchanged):
+#        tools.embodied_env.s0_mode=transparent
+#   2) Intent-aware VLM RL over frozen S0 (default below):
+#        tools.embodied_env.s0_mode=intent_aware
+#
+# Launch:
+#   bash examples/embodiment/run_vlm_policy.sh libero_gso_s0_grpo_qwen3_8_sglang \
+#     tools.embodied_env.s0_checkpoint_path=/mnt/public/guozhen/s0_mjwarp/runs/s0_4robot_v5/stage2_student/student_best.pt
+
+defaults:
+  - libero_gso_grpo_qwen3_8_sglang
+  - _self_
+
+runner:
+  experiment_name: "libero_gso_s0_grpo_qwen3_8_sglang"
+  logger:
+    experiment_name: "libero_gso_s0_grpo_qwen3_8_sglang"
+
+agentloop:
+  # Bounded physical-safety penalty on successful episodes only:
+  #   length_penalty_alpha (0.15) + s0_safety_penalty_alpha (0.15) = 0.30 < 1.0
+  # Failed episodes remain strictly 0.0 so DAPO equal-reward filtering is preserved.
+  s0_safety_penalty_alpha: 0.15
+  s0_max_violations_for_full_penalty: 3
+
+tools:
+  embodied_env:
+    # "off" | "transparent" | "intent_aware"
+    s0_mode: "intent_aware"
+    # Path to trained Stage-2 S0BaseStudentPolicy checkpoint (null = analytical fallback)
+    s0_checkpoint_path: null
+    s0_device: "cpu"
+    s0_force_limit_n: 18.0
+    # Flywheel JSONL path recording real VLM contact faults for offline S0 fine-tuning
+    s0_telemetry_path: "${runner.output_dir}/${runner.experiment_name}/s0_flywheel_telemetry.jsonl"

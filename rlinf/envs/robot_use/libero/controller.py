@@ -207,6 +207,40 @@ def observe_state(env: Any) -> dict[str, dict[str, float]]:
     return _round_state(measure_quantities(scene, observation))
 
 
+def _arm_gripper(robot: Any) -> Any:
+    """Return the active single-arm gripper across robosuite 1.4 and 1.5."""
+    g = robot.gripper
+    if isinstance(g, dict):
+        return next(iter(g.values()))
+    return g
+
+
+def _arm_controller(robot: Any) -> Any:
+    """Return the active single-arm OSC controller across robosuite 1.4 and 1.5."""
+    if hasattr(robot, "controller"):
+        return robot.controller
+    comp = getattr(robot, "composite_controller", None)
+    if comp is not None and hasattr(comp, "part_controllers"):
+        for key in ("right", "left", "arm"):
+            if key in comp.part_controllers:
+                return comp.part_controllers[key]
+        return next(iter(comp.part_controllers.values()))
+    return None
+
+
+def _eef_site_name(robot: Any, sim: Any) -> str:
+    """Resolve the end-effector MuJoCo site name across robosuite 1.4 and 1.5."""
+    ctrl = _arm_controller(robot)
+    if ctrl is not None and getattr(ctrl, "eef_name", None):
+        return str(ctrl.eef_name)
+    raw_id = getattr(robot, "eef_site_id", None)
+    if isinstance(raw_id, dict):
+        raw_id = next(iter(raw_id.values()))
+    if raw_id is not None:
+        return str(sim.model.site_id2name(int(raw_id)))
+    return "gripper0_grip_site"
+
+
 class MotionController:
     """Closed-loop OSC execution of one embodied motion tool command.
 
@@ -229,7 +263,7 @@ class MotionController:
         import robosuite.utils.transform_utils as transform
 
         self.scene = scene
-        self.gripper = scene.robots[0].gripper
+        self.gripper = _arm_gripper(scene.robots[0])
         measured = measure_quantities(scene, observation)
         base_pos, base_rot = _base(scene)
         tool_pos, tool_quat, _ = _tool(observation)
@@ -362,8 +396,8 @@ class MotionController:
     def _decouple(self, offsets: np.ndarray) -> np.ndarray:
         from robosuite.utils.control_utils import opspace_matrices
 
-        ctrl = self.scene.robots[0].controller
-        if not getattr(ctrl, "uncoupling", False):
+        ctrl = _arm_controller(self.scene.robots[0])
+        if ctrl is None or not getattr(ctrl, "uncoupling", False):
             return offsets
         lambda_full, lambda_pos, lambda_ori, _ = opspace_matrices(
             ctrl.mass_matrix, ctrl.J_full, ctrl.J_pos, ctrl.J_ori
@@ -394,7 +428,7 @@ class MotionController:
 
     def _velocity(self) -> tuple[np.ndarray, np.ndarray]:
         sim = self.scene.sim
-        site = self.scene.robots[0].controller.eef_name
+        site = _eef_site_name(self.scene.robots[0], sim)
         return (
             np.array(sim.data.get_site_xvelp(site), dtype=np.float64),
             np.array(sim.data.get_site_xvelr(site), dtype=np.float64),
@@ -447,6 +481,8 @@ def execute_command(
     *,
     native_budget: int,
     last_gripper_cmd: str = "open",
+    s0_runtime: Any = None,
+    task_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one motion command inside the simulator and return structured feedback."""
     if cmd is None:
@@ -481,8 +517,26 @@ def execute_command(
                 ),
             },
         }
-    controller = MotionController(scene, observation, cmd)
-    observation, actions, rewards, done, outcome = controller.move(int(native_budget))
+    s0_fb = None
+    if s0_runtime is not None and getattr(s0_runtime, "enabled", False):
+        from rlinf.envs.robot_use.s0.controller import execute_libero_s0_command
+
+        observation, actions, rewards, done, outcome, s0_fb, _intent = (
+            execute_libero_s0_command(
+                scene,
+                observation,
+                cmd,
+                native_budget=int(native_budget),
+                prev_state=prev_state,
+                runtime=s0_runtime,
+                task_meta=task_meta,
+            )
+        )
+    else:
+        controller = MotionController(scene, observation, cmd)
+        observation, actions, rewards, done, outcome = controller.move(
+            int(native_budget)
+        )
     success = bool(done) and sum(rewards) > 0.0
     curr_state = _round_state(measure_quantities(scene, observation))
     eff_cmd = (
@@ -492,7 +546,7 @@ def execute_command(
     )
     prev_arm = prev_state["arm"]
     curr_arm = curr_state["arm"]
-    feedback = {
+    feedback: dict[str, Any] = {
         "outcome": str(outcome),
         "actual_delta_cm": {
             "dx": round(curr_arm["x"] - prev_arm["x"], 1),
@@ -501,7 +555,12 @@ def execute_command(
         },
         "gripper_status": infer_gripper_status(curr_state["gripper"]["width"], eff_cmd),
     }
-    return {
+    s0_metrics: dict[str, Any] | None = None
+    if s0_fb is not None:
+        s0_metrics = s0_fb.to_metrics_dict()
+        if getattr(s0_runtime, "expose_s0_feedback", False):
+            feedback["s0"] = s0_fb.to_feedback_dict()
+    out: dict[str, Any] = {
         "observation": observation,
         "reward": 1.0 if success else 0.0,
         "success": success,
@@ -513,3 +572,6 @@ def execute_command(
         "feedback": feedback,
         "last_gripper_cmd": eff_cmd,
     }
+    if s0_metrics is not None:
+        out["s0_metrics"] = s0_metrics
+    return out

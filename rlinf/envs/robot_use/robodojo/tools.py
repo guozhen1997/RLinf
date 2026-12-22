@@ -33,6 +33,12 @@ from rlinf.envs.robot_use.geometry import (
     matrix_to_rpy,
     rpy_to_matrix,
 )
+from rlinf.envs.robot_use.s0.protocol import (
+    DEFAULT_FORCE_LIMIT_N,
+    S0Intent,
+    S0StepFeedback,
+    infer_s0_intent,
+)
 
 ROBODOJO_SCHEMA: dict[str, tuple[str, ...]] = {
     "left_arm": ("x", "y", "z", "roll", "pitch", "yaw"),
@@ -296,6 +302,107 @@ def build_robodojo_feedback(
     }
 
 
+def strip_s0_fields_for_robodojo(cmd: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``cmd`` without S0 metadata keys for RoboDojo subprocess IPC."""
+    return {
+        k: v
+        for k, v in cmd.items()
+        if k not in ("s0", "skill", "compliance", "force_limit")
+    }
+
+
+def synthesize_robodojo_s0_feedback(
+    *,
+    cmd: Mapping[str, Any],
+    outcome: str,
+    prev_state: Mapping[str, Mapping[str, float]] | None,
+    curr_state: Mapping[str, Mapping[str, float]] | None,
+    steps_executed: int = 0,
+    default_force_limit_n: float = DEFAULT_FORCE_LIMIT_N["robodojo"],
+) -> tuple[S0Intent, S0StepFeedback]:
+    """Build structured S0 physical telemetry from RoboDojo dual-arm execution state.
+
+    When Isaac Sim RoboDojo runs in cohort mode without an inline PyTorch S0 loop,
+    this adapter resolves the VLM's :class:`S0Intent`, computes residual tracking
+    error from the commanded vs. achieved dual-arm delta, and maps blocked/timeout
+    outcomes into canonical S0 physical events so VLM RL and telemetry stay uniform
+    across LIBERO and RoboDojo.
+    """
+    intent = infer_s0_intent(
+        cmd,
+        current_state=prev_state,
+        embodiment="robodojo",
+        default_force_limit_n=default_force_limit_n,
+    )
+    res_pos_cm = 0.0
+    contact_axis = "none"
+    if prev_state is not None and curr_state is not None:
+        try:
+            macro, _ = translate_tool_cmd_to_macro_action(
+                dict(cmd),
+                {k: dict(v) for k, v in prev_state.items()},
+            )
+            for arm in ROBODOJO_ARMS:
+                ak = f"{arm}_arm"
+                if ak not in prev_state or ak not in curr_state:
+                    continue
+                cmd_d = np.array(
+                    [macro[ak]["x"], macro[ak]["y"], macro[ak]["z"]], dtype=np.float64
+                )
+                act_d = np.array(
+                    [
+                        float(curr_state[ak]["x"]) - float(prev_state[ak]["x"]),
+                        float(curr_state[ak]["y"]) - float(prev_state[ak]["y"]),
+                        float(curr_state[ak]["z"]) - float(prev_state[ak]["z"]),
+                    ],
+                    dtype=np.float64,
+                )
+                err_vec = cmd_d - act_d
+                err_norm = float(np.linalg.norm(err_vec))
+                if err_norm > res_pos_cm:
+                    res_pos_cm = err_norm
+                    if err_norm > 1.5:
+                        contact_axis = ("x", "y", "z")[int(np.argmax(np.abs(err_vec)))]
+        except Exception:
+            pass
+
+    out_l = str(outcome).strip().lower()
+    if out_l in ("reached", "done"):
+        event = "REACHED"
+    elif out_l == "stopped":
+        event = "JAMMED_RECOVERY" if res_pos_cm >= 3.0 else "CONTACT_DETECTED"
+    elif out_l == "timeout":
+        event = "JAMMED_RECOVERY" if res_pos_cm >= 4.0 else "RUNNING"
+    else:
+        event = "RUNNING"
+
+    # Proxy telemetry only (no inline force sensor in RoboDojo cohort):
+    # NEVER fabricate force_violation=True from proxy forces so RoboDojo RL rewards
+    # are never poisoned by synthetic thresholds!
+    proxy_force_n = 0.0
+    if event in ("CONTACT_DETECTED", "JAMMED_RECOVERY"):
+        proxy_force_n = min(
+            float(default_force_limit_n)
+            * (0.95 if event == "JAMMED_RECOVERY" else 0.65),
+            60.0,
+        )
+
+    fb = S0StepFeedback(
+        event=event,
+        peak_force_n=proxy_force_n,
+        contact_axis=contact_axis,
+        slip_detected=False,
+        residual_pos_cm=res_pos_cm,
+        force_violation=False,
+        steps_executed=int(steps_executed),
+        skill=intent.skill,
+        compliance=intent.compliance,
+        force_limit_n=intent.force_limit_n,
+        hardware_force_ceiling_n=float(default_force_limit_n),
+    )
+    return intent, fb
+
+
 def project_robodojo_pixel_to_3d(
     points_in: list[dict[str, Any]],
     *,
@@ -441,6 +548,8 @@ __all__ = [
     "matrix_to_rpy",
     "project_robodojo_pixel_to_3d",
     "rpy_to_matrix",
+    "strip_s0_fields_for_robodojo",
+    "synthesize_robodojo_s0_feedback",
     "translate_tool_cmd_to_macro_action",
     "validate_raw_macro_action",
     "zero_macro_action",
